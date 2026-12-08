@@ -50,5 +50,9 @@ not leak into the Pi target. Each target opts into its own update mechanism.
 
 See [the plan](docs/next-steps.md) for whitelist versus lab passthrough,
 FireActions guest profiles, target-specific updates, and the next build gates.
+The [FireActions integration options](docs/fireactions-integration.md) compare
+community reuse with a minimal local NixOS integration, including trusted-pool
+selection, source compatibility and network acceptance gates. This is research,
+not a dependency pin or implemented runner service.
 The gateway's full requirements are in
 [issue #1](https://github.com/mickmister/nixos-pihole-ap/issues/1).

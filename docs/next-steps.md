@@ -17,8 +17,11 @@ adds FireActions and requests a multi-purpose repository.
 Proposed defaults, open to correction: whitelist-only gateway; optional explicit
 lab passthrough later; one policy profile per trusted client/segment; one
 restricted FireActions runner group initially; x86_64 Proxmox host VM; manual
-runner-host updates initially. Hardware, actual FireActions deployment/version,
-runner networking and representative agent workloads are still unknown.
+runner-host updates initially. Raspberry Pi 4 Model B is confirmed; RAM and USB
+Ethernet adapter remain unknown. Actual deployment, trusted runner networking and
+representative agent workloads still need validation. See the
+[FireActions integration research](fireactions-integration.md) for exact source
+versions, alternatives and acceptance gates; no dependencies are selected yet.
 
 ## Design
 
@@ -65,8 +68,11 @@ source IP or guest-held claim alone.
 
 Separate per-job profiles are possible design work, not an existing FireActions
 guarantee. They require binding job lifecycle to trusted interfaces or proxy
-identity and cleaning up policy on teardown. Start with a group unless different
-jobs need different grants. Ephemeral microVMs isolate job execution but still
+identity and cleaning up policy on teardown. Start with one trusted restricted pool; when jobs need different grants, select
+among preauthorized pools using GitHub runner group plus labels. Labels are
+scheduling metadata, not network authorization. At the inspected upstream version,
+all pools use the same hardcoded CNI network and paths; begin with separate
+runner-host instances for independent profiles, not two pools sharing one NAT. Ephemeral microVMs isolate job execution but still
 need network restrictions if containment is the goal.
 
 ### Updates per target
@@ -83,8 +89,10 @@ rollout is not necessarily easy just because both hosts run NixOS.
 
 ## Build plan
 
-1. Complete this composition foundation; confirm Pi hardware, FireActions
-   source/deployment, initial profile granularity and first real agent task.
+1. Preserve the completed module-only composition foundation; record Pi Model B
+   RAM/adapter details, initial trusted profiles and first real agent task. Use the
+   FireActions research recommendation (minimal local package/module candidate)
+   subject to toolchain, schema, licensing and runtime compatibility gates.
 2. Add stable pinned nixpkgs/hardware inputs and `flake.lock`, Pi hardware
    composition, independent system/image outputs and evaluation checks. Build
    the first single-client Ethernet lab image. Keep management provisioning and
@@ -95,9 +103,13 @@ rollout is not necessarily easy just because both hosts run NixOS.
 4. Implement ingress identity and default-deny routing with meaningful VM tests;
    add DNS/policy persistence, approvals and proxy enforcement with revocation
    and bypass tests. Bring up one representative agent workflow.
-5. Add the Proxmox disk builder and chosen FireActions integration; prove nested
-   KVM and a disposable job, then separate host and guest-group egress. Reuse
-   policy components only where they genuinely apply.
+5. Add the Proxmox disk builder and selected FireActions integration only after
+   compatibility review; prove nested KVM and a disposable job in the lab. Establish
+   separate host and restricted-pool enforcement before real workloads, then test
+   bypass/spoofing and optionally a second isolated profile. Follow the ordered
+   [implementation gates](fireactions-integration.md#ordered-first-implementation-slice-and-acceptance).
+   Pool pause only prevents scaling, not job admission: prove no-new-jobs and an
+   explicit active-job policy before manual generation updates/reboots.
 6. Add target-specific CI/release artifacts and provisioning, then Pi OTA after
    physical recovery evidence. Revisit optional FireActions host auto-updates
    after manual updates and job draining are understood.
