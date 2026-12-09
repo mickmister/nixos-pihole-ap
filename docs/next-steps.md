@@ -1,5 +1,9 @@
 # Multi-image foundation and first milestones
 
+> **2026-12-09:** FireActions architecture and implementation ordering below are
+> superseded by the [full implementation plan](fireactions-implementation-plan.md).
+> Pi scope and prior research remain unchanged.
+
 ## Goal
 
 Build reusable NixOS targets in one repository: a Pi security gateway and a

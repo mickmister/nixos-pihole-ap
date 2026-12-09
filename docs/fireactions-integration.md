@@ -1,5 +1,9 @@
 # FireActions on NixOS: integration research
 
+> **2026-12-09:** The FireActions architecture below is superseded by the
+> [full implementation plan](fireactions-implementation-plan.md). Retained as
+> historical integration research; Pi scope and prior evidence are preserved.
+
 ## Recommendation and status
 
 **Start with B: a minimal local package/systemd integration for a deliberately
