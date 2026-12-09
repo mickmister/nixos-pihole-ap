@@ -130,7 +130,7 @@ Separate proposal helper has only fixed-policy-repository branch/PR rights, no p
 
 ## 6. Ordered implementation and acceptance
 
-All engineering tasks include delegated implementation and independent source/diff/test review; priorities/dependencies are in evidence `tasks.json` (18 cohesive tasks).
+All engineering tasks include delegated implementation and independent source/diff/test review. Epic `task-2z5` contains the 18 tasks below, with acceptance criteria, repository ownership and blocking dependencies; evidence `tasks.json` preserves the reviewed definitions.
 
 **NOW, foundation (T01–T04):** source/synthetic-tap contracts/fixtures and bounded compatibility/network spike (actual Firecracker attachment is a later runtime gate); pinned packages and images; host module/storage. Acceptance: evaluated outputs, secret-free bootable QCOW2 and OCI/kernel artifacts, release identities and reproducible-source availability. These do not wait for real Proxmox settings, GitHub App or policy location. Spike failure stops unsafe datapath work, not image construction.
 
@@ -156,8 +156,35 @@ Engineering resolutions are tasks, not user library choices: toolchain/runtime/i
 
 ## 8. Next steps and limitations
 
-Final plan/tasks and the matching published documentation incorporate the corrections below. Have the independent reviewer source-check the revised critical contracts and task DAG before accepting the plan. Parent reviews final diff and only then creates beads. This plan creates none.
+The plan was established on 2026-12-09 after Sol drafting, `gpt-6-astra` review, correction, final Astra **PASS**, and parent source/diff/native-final review. Review evidence is in workspace `.workflow-evidence/full-implementation-plan-1/{review.md,resolution.md,final-review.md}`. The reviewed design is unchanged by this post-review backlog index.
 
-Astra's independent review requested five corrections; the finalization incorporates them and records the mapping in evidence `resolution.md`. A final independent review remains for the parent; this is not a claim of Astra PASS.
+Astra's five required corrections addressed the test-only secret-free registration seam, controller-outage revocation, generation-scoped trace context/transport/pins, feasible target-KVM sequencing, and final artifact repinning/devmapper unpack. These corrections are reflected in the component contracts and task acceptance criteria.
+
+### Created implementation backlog
+
+Epic: **`task-2z5` — single-VM FireActions platform**. Run `bd` from the workspace root, not repository subdirectories. Use `bd show <id>` for full scope/acceptance and `bd ready --parent task-2z5` for available work.
+
+| Plan task | Bead | Deliverable | Blocking plan tasks |
+| --- | --- | --- | --- |
+| T01 | `task-2z5.1` | Trusted guest attachment and lifecycle contract spike | — |
+| T02 | `task-2z5.2` | Pinned build inputs and existing FireActions package | — |
+| T03 | `task-2z5.3` | Fixture, development and assistant guest artifacts | T02 |
+| T04 | `task-2z5.4` | Host module, storage and installable disk | T02 |
+| T05 | `task-2z5.5` | Strict Git schema, immutable fetch and compiler | T02 |
+| T06 | `task-2z5.6` | Host datapath and isolated generation proxies | T01, T04, T05 |
+| T07 | `task-2z5.7` | FireActions allocation/revocation lifecycle integration | T01, T02 |
+| T08 | `task-2z5.8` | Fenced admission, teardown and restart quarantine | T05, T06, T07 |
+| T09 | `task-2z5.9` | Bounded guest admission hook and proxy propagation | T03, T07, T08 |
+| T10 | `task-2z5.10` | Secret-free enforcement fixture suite | T03, T04, T06, T07, T08, T09 |
+| T11 | `task-2z5.11` | S3 capability decision and narrow evidence transport | — |
+| T12 | `task-2z5.12` | Host manifests, proxy decisions and bypass evidence | T08, T11 |
+| T13 | `task-2z5.13` | Bounded private CargoWall capture/upload integration | T09, T11 |
+| T14 | `task-2z5.14` | Management-only evidence UI and Git proposals | T05, T11, T12, T13 |
+| T15 | `task-2z5.15` | Integrated artifacts and install/update/recovery runbook | T03, T04, T07, T08, T09, T10 |
+| T16 | `task-2z5.16` | Proxmox installation and target nested-KVM fixture proof | T10, T15 |
+| T17 | `task-2z5.17` | Protected authority, runtime integrations and real bootstrap | T11, T12, T13, T16 |
+| T18 | `task-2z5.18` | Representative E2E, reviewed changes and operational recovery | T14, T17 |
+
+Start T01 and T02; T11 can proceed independently with synthetic provider adapters. Answer the three §7 deployment questions while image/enforcement work advances. Proxmox installation follows prepared artifacts, and actual target fixture PASS precedes real GitHub integration. No implementation task has been claimed or completed by this planning session.
 
 This is source-grounded planning, not implemented or validated infrastructure. Prior research reports matcher and Git object-pinning probes twice passing, plus publisher fixtures: 10 discovered, 8 passed, 2 skipped (native nugs/OTLP decoder unavailable). Those prior tests establish narrow source/transport behavior only; they were not rerun here. No new builds/tests/downloads, infrastructure mutations, private S3 access or credential inspection occurred. The highest-risk unresolved proof is trusted preboot tap mapping with complete revocation/restart behavior; isolate and settle that early, rather than letting a UI or optimistic CNI diagram conceal it.
