@@ -1,0 +1,63 @@
+{ pkgs }:
+let
+  inherit (pkgs) lib;
+in {
+  # Keep the daemon on the same API generation as FA's containerd v1.7 client.
+  containerd = pkgs.stdenv.mkDerivation {
+    pname = "containerd";
+    version = "1.7.36";
+    src = pkgs.fetchurl {
+      url = "https://github.com/containerd/containerd/releases/download/v1.7.36/containerd-1.7.36-linux-amd64.tar.gz";
+      sha256 = "8397454e64fe81d893d26e10f8e393810c15c8ce5b50f6d34bbf1a4d87bfa023";
+    };
+    nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+    buildInputs = [ pkgs.stdenv.cc.cc.lib ];
+    sourceRoot = ".";
+    dontConfigure = true;
+    dontBuild = true;
+    installPhase = ''
+      mkdir -p $out/bin
+      cp bin/* $out/bin/
+    '';
+    meta = { license = lib.licenses.asl20; platforms = [ "x86_64-linux" ]; };
+  };
+  inherit (pkgs) firecracker cni-plugins lvm2;
+  tc-redirect-tap = pkgs.buildGoModule {
+    pname = "tc-redirect-tap";
+    version = "0.0.1";
+    src = pkgs.fetchFromGitHub {
+      owner = "hostinger";
+      repo = "tc-redirect-tap";
+      rev = "02a0fac858ab2e50340c8cbb48a8e988661132e8";
+      hash = "sha256-+CpymU9Lnr54M3LjWCI9PVMn1tA1q7OxZmXWlRPy690=";
+    };
+    # Upstream's pre-1.17 module metadata predates unsafe.Slice in its x/sys pin.
+    # Correct that dependency's language level without changing module contents.
+    preBuild = ''export GOFLAGS="$GOFLAGS -gcflags=golang.org/x/sys/unix=-lang=go1.17"'';
+    vendorHash = "sha256-cNHrCrWW+olsb88V8Vtl5EI0cUetrGyGNOYnqU9Jt4U=";
+    # Tests require privileged network namespaces; runtime acceptance is separate.
+    doCheck = false;
+    meta = { license = lib.licenses.asl20; platforms = [ "x86_64-linux" ]; };
+  };
+  fireactions-kernel = pkgs.linux_6_1.override {
+    structuredExtraConfig = lib.mapAttrs (_: lib.mkForce) (with lib.kernel; {
+      VIRTIO_PCI = yes;
+      VIRTIO_MMIO = yes;
+      VIRTIO_BLK = yes;
+      VIRTIO_NET = yes;
+      VIRTIO_BALLOON = yes;
+      VSOCKETS = yes;
+      VIRTIO_VSOCKETS = yes;
+      SERIAL_8250_CONSOLE = yes;
+      IP_PNP = yes;
+      DEVTMPFS = yes;
+      DEVTMPFS_MOUNT = yes;
+      EXT4_FS = yes;
+      BPF = yes;
+      BPF_SYSCALL = yes;
+      BPF_JIT = yes;
+    });
+    # Firecracker needs the ELF image, not NixOS's compressed bzImage.
+    postInstall = ''cp vmlinux $out/vmlinux'';
+  };
+}

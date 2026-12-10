@@ -7,7 +7,7 @@ FireActions/Firecracker runners.
 ## Structure
 
 ```text
-flake.nix                        Exported NixOS modules; image outputs come next
+flake.nix / flake.lock           Pinned packages/checks and exported NixOS modules
 modules/
   common/default.nix             Shared host defaults, without appliance roles
   gateway/README.md              Gateway role scope and enforcement gates
@@ -24,15 +24,19 @@ tests/README.md                  Integration and physical acceptance plan
 docs/next-steps.md               Decisions, assumptions, and staged build plan
 ```
 
-**Current status:** module-composition foundation, not a bootable image or an
-implemented gateway/runner service. The flake exports `nixosModules.common`,
+**Current status:** pinned x86_64 build/package foundation, not a bootable image
+or an implemented gateway/runner service. FireActions builds locally under Nix
+with its full upstream unit suite; runtime binary contracts also pass. Kernel
+build/boot and full image acceptance remain separate gates. See
+[build foundation](docs/build-foundation.md) for pins, commands and limitations. The flake exports `nixosModules.common`,
 `proxmoxGuest`, `piGateway`, and `fireactionsProxmox`. There are no image packages
 or `nixosConfigurations` yet. Target modules deliberately do not choose disks,
 credentials, interface names, or an installation `system.stateVersion`.
 
-The module-only flake has no external inputs. Introduce stable, pinned nixpkgs
-and compatible hardware inputs with `flake.lock` in the first image milestone.
-Do not add unpinned runner or hardware dependencies just to populate the tree.
+The flake locks nixpkgs 26.11 at an exact revision and content hash. Package
+outputs target x86_64-linux only; existing Pi modules remain exported without a
+Pi build dependency. The minimal SHA-pinned Actions workflow builds packages
+and the guest kernel; it does not publish a release or claim a deployable image.
 
 ## Composition rules
 

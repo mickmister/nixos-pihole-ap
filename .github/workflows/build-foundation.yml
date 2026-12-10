@@ -1,0 +1,40 @@
+name: Build foundation
+on:
+  push:
+    branches: ['vk/9d3a-nixos-raspberry']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: foundation-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  packages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.31.2/install
+          install_sha256: 078e2ffeddf6a9c1f22adf41458ccc46a58bb26911a9e01579645314f9982994
+          enable_kvm: false
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            max-jobs = 2
+            cores = 4
+      - name: Lock and output contracts
+        run: |
+          python3 tests/build-foundation.py
+          nix flake check --no-build --no-update-lock-file
+      - name: Build FireActions and run the complete upstream unit suite
+        run: nix build --no-update-lock-file --print-build-logs .#checks.x86_64-linux.fireactions
+      - name: Runtime binary contracts (no daemon or device setup)
+        run: nix build --no-update-lock-file --print-build-logs .#checks.x86_64-linux.runtime-contract
+      - name: Build guest ELF kernel
+        run: |
+          nix build --no-update-lock-file --print-build-logs .#fireactions-kernel -o result-kernel
+          test -s result-kernel/vmlinux
