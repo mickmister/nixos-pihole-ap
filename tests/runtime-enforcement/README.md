@@ -19,17 +19,24 @@ there is no blanket guest masquerade path.
 nix build .#runtime-test-tools -o result-runtime-tools
 nix build .#runtime-native-firewall -o result-native-firewall
 nix build .#fireactions-pool-fixture -o result-pool-fixture
-export PATH="$PWD/result-runtime-tools/bin:$PATH"
+PATH="$(readlink -e result-runtime-tools/bin):$PATH"
+export PATH
 for suite in packets daemon; do
   sudo -n env PATH="$PATH" RUNTIME_TEST="$suite" \
-    RUNTIME_SQUID="$PWD/result-runtime-tools/bin/squid" \
-    RUNTIME_CONNTRACK="$PWD/result-runtime-tools/bin/conntrack" \
-    RUNTIME_NATIVE_FIREWALL="$PWD/result-native-firewall" \
-    RUNTIME_FA_FIXTURE="$PWD/result-pool-fixture/bin/fa-pool-fixture" \
+    RUNTIME_SQUID="$(readlink -e result-runtime-tools/bin/squid)" \
+    RUNTIME_CONNTRACK="$(readlink -e result-runtime-tools/bin/conntrack)" \
+    RUNTIME_NATIVE_FIREWALL="$(readlink -e result-native-firewall)" \
+    RUNTIME_FA_FIXTURE="$(readlink -e result-pool-fixture/bin/fa-pool-fixture)" \
     PYTHONDONTWRITEBYTECODE=1 unshare --net --mount \
     bash tools/runtime-enforcement/test-isolated --isolated
 done
 ```
+
+Resolve the build-result links before privilege/cwd transitions: a checkout can
+have private (`0700`) ancestry that the proxy UID must not traverse. The isolated
+harness also canonicalizes these four inputs after any optional closure mount,
+before production `Network` drops proxy privileges. No checkout permissions or
+proxy isolation are relaxed.
 
 The Go fixture is compiled **into the same pinned/patched production source**
 through `fireactions.overrideAttrs`, not a rewritten client. It calls the actual

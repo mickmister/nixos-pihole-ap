@@ -50,11 +50,14 @@ jobs:
           nix build --no-update-lock-file .#runtime-native-firewall -o result-native-firewall
           nix build --no-update-lock-file .#fireactions-pool-fixture -o result-pool-fixture
           mkdir -p artifacts
-          export PATH="$PWD/result-runtime-tools/bin:$PATH"
-          export RUNTIME_SQUID="$PWD/result-runtime-tools/bin/squid"
-          export RUNTIME_CONNTRACK="$PWD/result-runtime-tools/bin/conntrack"
-          export RUNTIME_FA_FIXTURE="$PWD/result-pool-fixture/bin/fa-pool-fixture"
-          export RUNTIME_NATIVE_FIREWALL="$PWD/result-native-firewall"
+          # Resolve as the runner, before sudo/UID drops: workspace ancestry
+          # may be private, whereas production injects immutable store paths.
+          PATH="$(readlink -e result-runtime-tools/bin):$PATH"
+          RUNTIME_SQUID="$(readlink -e result-runtime-tools/bin/squid)"
+          RUNTIME_CONNTRACK="$(readlink -e result-runtime-tools/bin/conntrack)"
+          RUNTIME_FA_FIXTURE="$(readlink -e result-pool-fixture/bin/fa-pool-fixture)"
+          RUNTIME_NATIVE_FIREWALL="$(readlink -e result-native-firewall)"
+          export PATH RUNTIME_SQUID RUNTIME_CONNTRACK RUNTIME_FA_FIXTURE RUNTIME_NATIVE_FIREWALL
           for suite in packets daemon; do
             sudo -n env PATH="$PATH" RUNTIME_TEST="$suite" RUNTIME_SQUID="$RUNTIME_SQUID" RUNTIME_CONNTRACK="$RUNTIME_CONNTRACK" RUNTIME_FA_FIXTURE="$RUNTIME_FA_FIXTURE" RUNTIME_NATIVE_FIREWALL="$RUNTIME_NATIVE_FIREWALL" PYTHONDONTWRITEBYTECODE=1 unshare --net --mount bash tools/runtime-enforcement/test-isolated --isolated | tee "artifacts/runtime-$suite.log"
           done

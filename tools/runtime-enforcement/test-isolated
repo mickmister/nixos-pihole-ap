@@ -11,6 +11,15 @@ if [[ -n ${RUNTIME_NIX_CLOSURE:-} ]]; then
   mount --bind "$RUNTIME_NIX_CLOSURE/nix" /nix
   mount -o remount,bind,ro /nix
 fi
+# Resolve fixture links while still privileged, before Python launches children
+# (Squid execs after setuid). Never grant traversal of private checkout ancestry.
+# Do this after the optional closure mount so /nix/store targets are available.
+for name in RUNTIME_SQUID RUNTIME_CONNTRACK RUNTIME_FA_FIXTURE RUNTIME_NATIVE_FIREWALL; do
+  if [[ -n ${!name:-} ]]; then
+    resolved=$(readlink -e -- "${!name}")
+    export "$name=$resolved"
+  fi
+done
 case ${RUNTIME_TEST:-packets} in
   packets) exec python3 tests/runtime-enforcement/packets.py --isolated ;;
   integration) exec python3 tests/runtime-enforcement/integration.py --isolated ;;
