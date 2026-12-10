@@ -31,6 +31,7 @@ jobs:
           nix flake check --no-build --no-update-lock-file
           bash -n tools/host-install/provision-thinpool
           python3 tests/build-foundation.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tests/ordinary-boot.py
       - name: Full upstream unit suite and runtime contracts
         run: |
           nix build --no-update-lock-file --print-build-logs .#checks.x86_64-linux.fireactions .#checks.x86_64-linux.runtime-contract .#checks.x86_64-linux.enforcement-state
@@ -131,6 +132,7 @@ jobs:
           name: boot-diagnostics-${{ github.sha }}
           path: |
             artifacts/*serial.log
+            artifacts/host-boot-provenance.json
             artifacts/runtime-*.log
             artifacts/source-tests.log
           if-no-files-found: ignore

@@ -5,10 +5,34 @@
     wantedBy = [ "multi-user.target" ];
     after = [ "systemd-user-sessions.service" "fireactions-agent.service" ];
     unitConfig.ConditionKernelCommandLine = "fireactions.bootcheck=1";
-    serviceConfig = { Type = "oneshot"; StandardOutput = "journal+console"; StandardError = "journal+console"; };
-    path = [ pkgs.coreutils pkgs.systemd pkgs.iproute2 ];
+    serviceConfig = {
+      Type = "exec";
+      TimeoutStartSec = 240;
+      RuntimeMaxSec = 240;
+      StandardOutput = "journal+console";
+      StandardError = "journal+console";
+    };
+    path = [ pkgs.coreutils pkgs.systemd pkgs.iproute2 pkgs.util-linux pkgs.gnugrep ];
+    # ExecStopPost also runs on timeout/signal, when the script cannot trap EXIT.
+    postStop = ''
+      if test ! -e /run/fireactions-ordinary-boot-pass; then
+        echo FIREACTIONS_ORDINARY_BOOT_DIAGNOSTICS_BEGIN
+        timeout 10 systemctl --no-pager --full status dbus.service dbus-broker.service \
+          systemd-journald.service systemd-logind.service fireactions-ordinary-boot-check.service || true
+        timeout 10 systemctl --no-pager --failed || true
+        timeout 10 systemctl --no-pager list-jobs || true
+        timeout 10 systemctl show --property=SystemState,NFailedUnits || true
+        timeout 10 findmnt || true
+        timeout 10 journalctl -b --no-pager -n 400 -o short-monotonic || true
+        timeout 10 journalctl -b --no-pager -n 200 -o short-monotonic \
+          -u dbus.service -u dbus-broker.service -u systemd-logind.service || true
+        echo FIREACTIONS_ORDINARY_BOOT_DIAGNOSTICS_END
+        echo FIREACTIONS_ORDINARY_BOOT_FAIL >/dev/ttyS0
+      fi
+    '';
     script = ''
       set -eu
+      rm -f /run/fireactions-ordinary-boot-pass
       if test -f /etc/fireactions/guest-contract.json; then
         # This is the FIRST activation, with fresh /run, not a second activation.
         test ! -L '/usr/local/bin/*'
@@ -27,11 +51,9 @@
         test "$started" -gt 0
         ip -4 addr show dev eth0 | grep '10.231.0.2/30'
       else
-        test "$(systemctl is-enabled sshd.service 2>/dev/null || true)" != enabled
-        test "$(systemctl is-active fireactions.target || true)" = inactive
-        test -x /run/current-system/sw/bin/firecracker
-        test -f /etc/fireactions/containerd.toml
+        ${builtins.readFile ./boot-health.sh}
       fi
+      touch /run/fireactions-ordinary-boot-pass
       echo FIREACTIONS_ORDINARY_BOOT_PASS >/dev/ttyS0
     '';
   };
