@@ -24,18 +24,21 @@ class Foundation(unittest.TestCase):
         source = (ROOT / 'flake.nix').read_text()
         for name in ('common', 'proxmoxGuest', 'piGateway', 'fireactionsProxmox'):
             self.assertRegex(source, rf'\b{name} = import ')
-        self.assertNotIn('nixosConfigurations', source)
+        self.assertIn('nixosConfigurations.fireactions-proxmox', source)
 
     def test_actions_pinned_and_fail_closed(self):
         workflow = (ROOT / '.github/workflows/build-foundation.yml').read_text()
         refs = re.findall(r'uses: (\S+)', workflow)
-        self.assertEqual(len(refs), 2)
+        self.assertEqual(len(refs), 4)
         for ref in refs:
             self.assertRegex(ref, r'^[\w/-]+@[0-9a-f]{40}$')
         self.assertNotIn('continue-on-error', workflow)
         self.assertNotIn('pull_request_target', workflow)
         self.assertIn('persist-credentials: false', workflow)
-        self.assertIn('timeout-minutes: 60', workflow)
+        self.assertIn('timeout-minutes: 90', workflow)
+        self.assertIn('ordinary-boot.py', workflow)
+        self.assertIn('test-emergency-isolated.py', workflow)
+        self.assertIn('sha256sum', workflow)
 
 
 if __name__ == '__main__':

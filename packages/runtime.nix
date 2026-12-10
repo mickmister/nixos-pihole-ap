@@ -40,7 +40,26 @@ in {
     meta = { license = lib.licenses.asl20; platforms = [ "x86_64-linux" ]; };
   };
   fireactions-kernel = pkgs.linux_6_1.override {
+    # Vendored official Firecracker v1.10.1 config, commit
+    # 1fcdaec088da9e30c2c111f9feb2649118488361; SHA256
+    # 391d8d498f89e56b391be5ea4a7501ebc44e6d094331ecaabdefed1da6b28a96.
+    # No module drivers, distro defaults or unpinned remote configuration.
+    defconfig = "firecracker_defconfig";
+    kernelPatches = [
+      { name = "official-firecracker-minimal-config"; patch = ./guests/firecracker-config.patch; }
+      { name = "libbpf-c23-const-next-path"; patch = ./guests/libbpf-c23-const.patch; }
+    ];
+    autoModules = false;
+    preferBuiltin = true;
+    enableCommonConfig = false;
     structuredExtraConfig = lib.mapAttrs (_: lib.mkForce) (with lib.kernel; {
+      # Linux 6.1 KPROBES depends on MODULES. Enable capability, but no =m
+      # drivers are selected; all runtime requirements remain built in.
+      MODULES = yes;
+      PCI = yes;
+      BPF_JIT_ALWAYS_ON = yes;
+      BPF_JIT_DEFAULT_ON = yes;
+      BPF_JIT = yes;
       VIRTIO_PCI = yes;
       VIRTIO_MMIO = yes;
       VIRTIO_BLK = yes;
@@ -55,7 +74,23 @@ in {
       EXT4_FS = yes;
       BPF = yes;
       BPF_SYSCALL = yes;
-      BPF_JIT = yes;
+      BPF_EVENTS = yes;
+      CGROUPS = yes;
+      CGROUP_BPF = yes;
+      NET = yes;
+      INET = yes;
+      NET_SCHED = yes;
+      NET_CLS_ACT = yes;
+      NET_CLS_BPF = yes;
+      NET_ACT_BPF = yes;
+      NET_SCH_INGRESS = yes;
+      FTRACE = yes;
+      KPROBE_EVENTS = yes;
+      KPROBES = yes;
+      TRACEPOINTS = yes;
+      DEBUG_INFO = yes;
+      DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT = yes;
+      DEBUG_INFO_BTF = yes;
     });
     # Firecracker needs the ELF image, not NixOS's compressed bzImage.
     postInstall = ''cp vmlinux $out/vmlinux'';

@@ -24,19 +24,22 @@ tests/README.md                  Integration and physical acceptance plan
 docs/next-steps.md               Decisions, assumptions, and staged build plan
 ```
 
-**Current status:** pinned x86_64 build/package foundation, not a bootable image
-or an implemented gateway/runner service. FireActions builds locally under Nix
-with its full upstream unit suite; runtime binary contracts also pass. Kernel
-build/boot and full image acceptance remain separate gates. See
-[build foundation](docs/build-foundation.md) for pins, commands and limitations. The flake exports `nixosModules.common`,
-`proxmoxGuest`, `piGateway`, and `fireactionsProxmox`. There are no image packages
-or `nixosConfigurations` yet. Target modules deliberately do not choose disks,
-credentials, interface names, or an installation `system.stateVersion`.
+**Current status:** real x86_64 host QCOW2/system-closure and fixture/development/
+assistant OCI-compatible image derivations, a host service/storage/supervisor
+foundation, and artifact-publishing CI are implemented. Nix evaluation passes;
+actual final image/kernel builds and boot acceptance are **pendingCI**, not PASS.
+Controller/proxy/lifecycle/helper integration remains incomplete (T06–T09).
+See [host/guest build and install contracts](docs/host-guest-images.md) and
+[build foundation](docs/build-foundation.md). The flake preserves module exports
+`common`, `proxmoxGuest`, `piGateway`, `fireactionsProxmox`, and adds
+`nixosConfigurations.fireactions-proxmox`. Factory SSH and manager startup are off;
+no credentials ship. No gateway implementation or production acceptance is claimed.
 
 The flake locks nixpkgs 26.11 at an exact revision and content hash. Package
 outputs target x86_64-linux only; existing Pi modules remain exported without a
-Pi build dependency. The minimal SHA-pinned Actions workflow builds packages
-and the guest kernel; it does not publish a release or claim a deployable image.
+Pi build dependency. SHA-pinned Actions builds the host, guests and ELF kernel,
+checks actual formats, and uploads checksummed artifacts with honest pending
+integration/boot gates; it does not publish a production release.
 
 ## Composition rules
 

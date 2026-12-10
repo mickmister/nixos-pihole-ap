@@ -3,10 +3,11 @@
   imports = [
     ../../modules/common
     ../../hardware/proxmox
+    ../../modules/fireactions
   ];
 
   networking.hostName = lib.mkDefault "fireactions";
 
-  # Add the selected FireActions role after nested KVM and guest networking
-  # have been verified. Guest microVMs have a separate image lifecycle.
+  # Composition exports the opt-in role; hosts explicitly enable it. Guest
+  # microVMs have a separate image lifecycle and pending boot acceptance.
 }

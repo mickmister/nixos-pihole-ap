@@ -1,4 +1,4 @@
-name: Build foundation
+name: Build host and guest images
 on:
   push:
     branches: ['vk/9d3a-nixos-raspberry']
@@ -7,12 +7,12 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: foundation-${{ github.ref }}
+  group: images-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  packages:
+  images:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
@@ -26,15 +26,75 @@ jobs:
             experimental-features = nix-command flakes
             max-jobs = 2
             cores = 4
-      - name: Lock and output contracts
+      - name: Evaluate all modules and derivations
         run: |
-          python3 tests/build-foundation.py
           nix flake check --no-build --no-update-lock-file
-      - name: Build FireActions and run the complete upstream unit suite
-        run: nix build --no-update-lock-file --print-build-logs .#checks.x86_64-linux.fireactions
-      - name: Runtime binary contracts (no daemon or device setup)
-        run: nix build --no-update-lock-file --print-build-logs .#checks.x86_64-linux.runtime-contract
-      - name: Build guest ELF kernel
+          sudo python3 tools/host-install/test-contracts.py
+          sudo python3 tools/host-install/test-runtime-config.py
+          bash -n tools/host-install/provision-thinpool
+          python3 tests/build-foundation.py
+          sudo -n unshare --net python3 tools/host-install/test-emergency-isolated.py --isolated
+      - name: Full upstream unit suite and runtime contracts
         run: |
-          nix build --no-update-lock-file --print-build-logs .#fireactions-kernel -o result-kernel
-          test -s result-kernel/vmlinux
+          nix build --no-update-lock-file --print-build-logs .#checks.x86_64-linux.fireactions .#checks.x86_64-linux.runtime-contract
+      - name: Build real host disk, closure and guests
+        run: |
+          mkdir -p artifacts
+          for output in host-system host-qcow2 host-closure guest-fixture guest-development guest-assistant guest-kernel-config fireactions-kernel image-manifest; do
+            nix build --no-update-lock-file --print-build-logs ".#$output" -o "result-$output"
+          done
+          cp -L result-host-qcow2/*.qcow2 artifacts/host.qcow2
+          cp -L result-host-closure/system-closure.tar.gz artifacts/
+          for profile in fixture development assistant; do
+            cp -L "result-guest-$profile" "artifacts/guest-$profile.tar.gz"
+          done
+          cp -L result-fireactions-kernel/vmlinux artifacts/vmlinux
+          cp -L result-guest-kernel-config artifacts/guest-kernel.config
+          python3 packages/guests/check-kernel-config.py artifacts/guest-kernel.config
+          cp -L result-image-manifest artifacts/build-inputs.json
+      - name: Inspect actual artifact formats and rootfs closure
+        run: |
+          readelf -h artifacts/vmlinux | tee artifacts/kernel-elf.txt
+          grep -q 'Advanced Micro Devices X86-64' artifacts/kernel-elf.txt
+          python3 tools/host-install/check-images.py artifacts/guest-*.tar.gz | tee artifacts/rootfs-validation.jsonl
+          nix shell --no-update-lock-file .#qemu-tools --command qemu-img check artifacts/host.qcow2
+          nix shell --no-update-lock-file .#qemu-tools --command qemu-img info --output=json artifacts/host.qcow2 > artifacts/disk-info.json
+      - name: Ordinary TCG host and first-activation guest boot
+        run: |
+          nix shell --no-update-lock-file .#qemu-tools --command sh -c 'sudo env PATH="$PATH" python3 tools/host-install/ordinary-boot.py artifacts result-host-system'
+      - name: Hash actual artifacts and publish honest validation levels
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          root = pathlib.Path('artifacts')
+          artifacts = {}
+          for path in sorted(root.iterdir()):
+              h = hashlib.sha256()
+              with path.open('rb') as f:
+                  for chunk in iter(lambda: f.read(1024*1024), b''): h.update(chunk)
+              artifacts[path.name] = {'sha256': h.hexdigest(), 'bytes': path.stat().st_size}
+          (root/'manifest.json').write_text(json.dumps({
+              'schema': 1, 'source': os.environ['SOURCE_SHA'], 'architecture': 'x86_64-linux',
+              'inputs': json.loads((root/'build-inputs.json').read_text()), 'artifacts': artifacts,
+              'validation': {'derivationBuilds': 'PASS', 'elfAndRootfsContracts': 'PASS',
+                  'ordinaryBoot': 'PASS', 'nestedKVM': 'pendingTarget',
+                  'T06T08ControllerIntegration': 'pending', 'T09FixtureHelper': 'pending',
+                  'providerHelloWorld': 'pendingDeployment'}}, indent=2)+'\n')
+          PY
+          (cd artifacts && sha256sum * > SHA256SUMS)
+      - name: Retain boot diagnostics on required gate failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: boot-diagnostics-${{ github.sha }}
+          path: artifacts/*serial.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fireactions-x86_64-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14
