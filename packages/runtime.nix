@@ -39,7 +39,7 @@ in {
     doCheck = false;
     meta = { license = lib.licenses.asl20; platforms = [ "x86_64-linux" ]; };
   };
-  fireactions-kernel = pkgs.linux_6_1.override {
+  fireactions-kernel = (pkgs.linux_6_1.override {
     # Vendored official Firecracker v1.10.1 config, commit
     # 1fcdaec088da9e30c2c111f9feb2649118488361; SHA256
     # 391d8d498f89e56b391be5ea4a7501ebc44e6d094331ecaabdefed1da6b28a96.
@@ -94,5 +94,13 @@ in {
     });
     # Firecracker needs the ELF image, not NixOS's compressed bzImage.
     postInstall = ''cp vmlinux $out/vmlinux'';
-  };
+  }).overrideAttrs (old: {
+    # Locked nixpkgs build.nix concatenates/removes per-module certificates.
+    # With built-ins only, modules.order is empty: xargs must NOT invoke cat
+    # (stdin) or rm (missing operand). Preserve the actual install/BTF pipeline.
+    postInstall = builtins.replaceStrings
+      [ "xargs -d'\\n' cat" "xargs -d'\\n' rm" ]
+      [ "xargs -r -d'\\n' cat" "xargs -r -d'\\n' rm" ]
+      old.postInstall;
+  });
 }
