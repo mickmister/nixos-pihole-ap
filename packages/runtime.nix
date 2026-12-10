@@ -92,8 +92,6 @@ in {
       DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT = yes;
       DEBUG_INFO_BTF = yes;
     });
-    # Firecracker needs the ELF image, not NixOS's compressed bzImage.
-    postInstall = ''cp vmlinux $out/vmlinux'';
   }).overrideAttrs (old: {
     # Locked nixpkgs build.nix concatenates/removes per-module certificates.
     # With built-ins only, modules.order is empty: xargs must NOT invoke cat
@@ -101,6 +99,13 @@ in {
     postInstall = builtins.replaceStrings
       [ "xargs -d'\\n' cat" "xargs -d'\\n' rm" ]
       [ "xargs -r -d'\\n' cat" "xargs -r -d'\\n' rm" ]
-      old.postInstall;
+      old.postInstall + ''
+        # build.nix has moved the BTF-bearing ELF to the dev build tree by
+        # this point (and may have cd'd into the modules output). Publish a
+        # real file in the main output, not a symlink retaining all headers.
+        install -m644 "$buildRoot/vmlinux" "$out/vmlinux"
+        ${pkgs.stdenv.cc.bintools.targetPrefix}readelf -h "$out/vmlinux"
+        ${pkgs.stdenv.cc.bintools.targetPrefix}readelf -S "$out/vmlinux" | grep -F '.BTF'
+      '';
   });
 }

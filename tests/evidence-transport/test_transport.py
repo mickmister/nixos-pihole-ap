@@ -40,6 +40,19 @@ class TransportTests(unittest.TestCase):
     def files(self):
         return {p.relative_to(self.root).as_posix() for p in self.root.rglob('*') if p.is_file()}
 
+    def test_directory_read_does_not_create_and_write_fsyncs(self):
+        from unittest.mock import patch
+        import os
+        with self.assertRaises(FileNotFoundError):
+            self.store.get('missing/child/member.json', 1024)
+        self.assertFalse((self.root / 'missing').exists())
+        original = os.fsync
+        with patch.object(et.os, 'fsync', wraps=original) as fsync:
+            self.store.put('new/member.json', b'{}')
+            # Parent directory creation + member data + member parent directory.
+            self.assertGreaterEqual(fsync.call_count, 3)
+        self.assertEqual(self.store.get('new/member.json', 2), b'{}')
+
     def test_fixed_keys_trace_context_and_exact_readback(self):
         slot = self.slot()
         receipt = self.collector.collect(slot, self.artifacts())

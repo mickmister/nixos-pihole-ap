@@ -1,5 +1,6 @@
 { pkgs, nixpkgs, system, fireactions }:
 let
+  telemetryPython = import ../observability-python.nix { inherit pkgs; };
   mkGuest = profile:
     let
       guest = nixpkgs.lib.nixosSystem {
@@ -26,8 +27,8 @@ let
           };
           environment.systemPackages = with pkgs; [
             fireactions github-runner bash coreutils curl cacert gitMinimal
-            iproute2 jq python3
-          ] ++ lib.optionals (profile != "fixture") [ pkgs.nodejs pkgs.gnumake pkgs.gcc ];
+            iproute2 jq
+          ] ++ [ telemetryPython ] ++ lib.optionals (profile != "fixture") [ pkgs.nodejs pkgs.gnumake pkgs.gcc ];
           # FA deliberately supplies a fixed FHS PATH to run.sh. Populate its
           # command seam without an Ubuntu base or mutable remote downloads.
           system.activationScripts.fireactions-layout = lib.stringAfter [ "users" ] ''
@@ -39,6 +40,7 @@ let
             ln -sfn ${fireactions}/bin/fireactions /usr/bin/fireactions
             ln -sfn ${pkgs.systemd}/bin/systemctl /usr/bin/systemctl
             ln -sfn ${runnerStart} /opt/runner/run.sh
+            ln -sfn ${helperHook} /opt/fireactions/hooks/job-started
             chown runner:runner /opt/runner
           '';
           systemd.services.fireactions-agent = {
@@ -47,7 +49,7 @@ let
             after = [ "network.target" ];
             path = [ pkgs.systemd ];
             serviceConfig = {
-              ExecStart = "${fireactions}/bin/fireactions agent --log-level=info";
+              ExecStart = if profile == "fixture" then "${fixtureAgent}" else "${fireactions}/bin/fireactions agent --log-level=info";
               Restart = "on-failure";
               RestartSec = 5;
             };
@@ -59,15 +61,27 @@ let
             hook = "/opt/fireactions/hooks/job-started";
             runnerEnv = "/opt/runner/.env";
             runnerRoot = "/opt/runner";
-            fixtureAcceptance = "pending-T09-real-helper";
+            fixtureAcceptance = "same-helper-controlled-denial; actual Firecracker and runner hook timing require runtime proof";
           };
           environment.variables.SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
           systemd.tmpfiles.rules = [ "d /opt/fireactions/hooks 0755 root root -" ];
           documentation.enable = false;
         }) ];
       };
+      helperSource = ../../tools/guest-admission;
+      helperHook = pkgs.writeShellScript "fireactions-job-started" ''
+        exec ${pkgs.python3}/bin/python3 ${helperSource}/helper.py
+      '';
+      fixtureAgent = pkgs.writeShellScript "fireactions-fixture-agent" ''
+        exec ${pkgs.python3}/bin/python3 ${helperSource}/fixture.py
+      '';
       runnerStart = pkgs.writeShellScript "fireactions-runner-start" ''
+        set -eu
+        host="$(${pkgs.python3}/bin/python3 ${helperSource}/startup.py)"
         export RUNNER_ROOT=/opt/runner
+        export ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/fireactions/hooks/job-started
+        export HTTP_PROXY="http://$host:3128" HTTPS_PROXY="http://$host:3128"
+        export http_proxy="$HTTP_PROXY" https_proxy="$HTTPS_PROXY" NO_PROXY= no_proxy=
         export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
         exec ${pkgs.github-runner}/bin/run.sh "$@"
       '';

@@ -217,6 +217,7 @@ class Authority:
     ref: str = "refs/heads/approved"
     blob: str = "policies.json"
     local_fixture: bool = False
+    credential_file: str | None = None
 
     def validate(self):
         if not re.fullmatch(r"refs/heads/[A-Za-z0-9][A-Za-z0-9_/-]{0,127}", self.ref) or "//" in self.ref:
@@ -228,9 +229,17 @@ class Authority:
                 raise PolicyError("absolute fixture path required")
         elif not re.fullmatch(r"https://[a-z0-9.-]+/[A-Za-z0-9_/-]+(?:\.git)?", self.repository):
             raise PolicyError("credential-free fixed HTTPS authority required")
+        if self.credential_file is not None:
+            if (self.local_fixture or type(self.credential_file) is not str
+                    or not self.credential_file.startswith('/')
+                    or str(Path(self.credential_file)) != self.credential_file
+                    or self.credential_file.startswith('/nix/store/')
+                    or any(c.isspace() for c in self.credential_file)):
+                raise PolicyError("fixed external credential path required")
 
 
-def fetch_snapshot(authority, allowed_pools, allowed_profiles, *, git_executable):
+def fetch_snapshot(authority, allowed_pools, allowed_profiles, *, git_executable, ca_file=None,
+                   credential_helper=None):
     """git_executable is an absolute host-packaged executable, NEVER policy/guest data.
 
     NixOS consumer passes e.g. ${pkgs.git}/bin/git. There is no FHS/PATH fallback.
@@ -241,6 +250,21 @@ def fetch_snapshot(authority, allowed_pools, allowed_profiles, *, git_executable
             or not Path(git_executable).is_file() or not os.access(git_executable, os.X_OK)):
         raise PolicyError("fixed absolute packaged Git executable required")
     authority.validate()
+    if ca_file is not None and (not isinstance(ca_file, str) or not Path(ca_file).is_absolute() or not Path(ca_file).is_file()):
+        raise PolicyError("fixed packaged CA file required")
+    auth_options = []
+    if authority.credential_file is not None:
+        from .credential import load, CredentialError
+        if (type(credential_helper) is not str or not credential_helper.startswith('/')
+                or str(Path(credential_helper)) != credential_helper
+                or not re.fullmatch(r'/[A-Za-z0-9_./+-]+', credential_helper)
+                or not os.access(credential_helper, os.X_OK)):
+            raise PolicyError('fixed packaged credential helper required')
+        try:
+            load(authority.credential_file, authority.repository)
+        except CredentialError:
+            raise PolicyError('protected policy credential unavailable') from None
+        auth_options = ['-c', 'credential.helper=' + credential_helper]
     started = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="fa-policy-") as directory:
         env = {"PATH": str(Path(git_executable).parent), "HOME": directory, "XDG_CONFIG_HOME": directory,
@@ -248,11 +272,17 @@ def fetch_snapshot(authority, allowed_pools, allowed_profiles, *, git_executable
                "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1",
                "GIT_ALLOW_PROTOCOL": "file" if authority.local_fixture else "https",
                "GIT_LFS_SKIP_SMUDGE": "1", "LC_ALL": "C"}
+        if ca_file is not None:
+            env['GIT_SSL_CAINFO'] = ca_file
+        if auth_options:
+            env['FA_POLICY_CREDENTIAL_FILE'] = authority.credential_file
+            env['FA_POLICY_REPOSITORY'] = authority.repository
         def limits():
             resource.setrlimit(resource.RLIMIT_FSIZE, (16 * 1024 * 1024, 16 * 1024 * 1024))
             resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
             resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
             resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         def git(*args, bound=MAX_BYTES):
             remaining = 10 - (time.monotonic() - started)
             if remaining <= 0:
@@ -261,6 +291,8 @@ def fetch_snapshot(authority, allowed_pools, allowed_profiles, *, git_executable
                 try:
                     proc = subprocess.Popen([git_executable, "-c", "core.hooksPath=/dev/null",
                         "-c", "protocol.ext.allow=never", "-c", "http.followRedirects=false",
+                        "-c", "credential.helper=", "-c", "credential.useHttpPath=true",
+                        "-c", "http.sslVerify=true", *auth_options,
                         "-c", "fetch.unpackLimit=1", "-c", "transfer.unpackLimit=1",
                         "-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=5",
                         *args], cwd=directory, env=env, stdin=subprocess.DEVNULL,

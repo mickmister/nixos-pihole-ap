@@ -28,6 +28,12 @@ for filename in sys.argv[1:]:
         assert any(n.endswith('/bin/fireactions') for n in names)
         assert any(n.endswith('/bin/Runner.Listener') for n in names)
         assert any(n.endswith('/fireactions-agent.service') for n in names)
+        # These must be closure members, not merely strings in the flake.
+        for helper in ('helper.py', 'startup.py', 'fixture.py'):
+            assert any(n.endswith('/' + helper) for n in names), helper + ' missing'
+        assert any(n.endswith('-fireactions-job-started') for n in names)
+        assert any(n.endswith('-fireactions-runner-start') for n in names)
         print(json.dumps({'artifact': pathlib.Path(filename).name,
                           'rootfsClosureContract': 'PASS',
-                          'boot': 'pendingCI', 'fixtureHelper': 'pendingT09'}))
+                          'boot': 'notTestedByArchiveInspection',
+                          'fixtureHelper': 'closurePresent; targetHookOrderingPending'}))

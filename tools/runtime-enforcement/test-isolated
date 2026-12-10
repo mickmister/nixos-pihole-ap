@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Run only inside a fresh namespace; optional read-only Nix closure mount is
+# mount-namespace-local, never a host installation.
+set -euo pipefail
+if [[ ${1:-} != --isolated ]] || [[ $(readlink /proc/self/ns/net) == $(readlink /proc/1/ns/net) ]]; then
+  echo 'REFUSED: sudo unshare --net --mount required' >&2; exit 1
+fi
+if [[ -n ${RUNTIME_NIX_CLOSURE:-} ]]; then
+  mount --make-rprivate /
+  mkdir -p /nix
+  mount --bind "$RUNTIME_NIX_CLOSURE/nix" /nix
+  mount -o remount,bind,ro /nix
+fi
+case ${RUNTIME_TEST:-packets} in
+  packets) exec python3 tests/runtime-enforcement/packets.py --isolated ;;
+  integration) exec python3 tests/runtime-enforcement/integration.py --isolated ;;
+  daemon) exec python3 tests/runtime-enforcement/daemon_faults.py --isolated ;;
+  *) echo 'unknown test' >&2; exit 1 ;;
+esac

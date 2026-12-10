@@ -273,7 +273,7 @@ class DirectoryStore:
     def __init__(self, root):
         self.root = Path(root).absolute()
 
-    def _parent(self, key):
+    def _parent(self, key, *, create=True):
         if (type(key) is not str or len(key) > 512 or
                 not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*', key) or
                 any(p in ('.', '..') for p in key.split('/'))):
@@ -286,10 +286,12 @@ class DirectoryStore:
                 os.close(fd)
                 fd = child
             for part in key.split('/')[:-1]:
-                try:
-                    os.mkdir(part, mode=0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
+                if create:
+                    try:
+                        os.mkdir(part, mode=0o700, dir_fd=fd)
+                        os.fsync(fd)
+                    except FileExistsError:
+                        pass
                 child = os.open(part, flags, dir_fd=fd)
                 os.close(fd)
                 fd = child
@@ -305,11 +307,14 @@ class DirectoryStore:
                          0o600, dir_fd=parent)
             with os.fdopen(fd, 'wb') as stream:
                 stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.fsync(parent)
         finally:
             os.close(parent)
 
     def get(self, key, limit):
-        parent, name = self._parent(key)
+        parent, name = self._parent(key, create=False)
         try:
             fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(fd, 'rb') as stream:

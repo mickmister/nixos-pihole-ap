@@ -28,8 +28,14 @@ docs/next-steps.md               Decisions, assumptions, and staged build plan
 assistant OCI-compatible image derivations, a host service/storage/supervisor
 foundation, and artifact-publishing CI are implemented. Nix evaluation passes;
 actual final image/kernel builds and boot acceptance are **pendingCI**, not PASS.
-Controller/proxy/lifecycle/helper integration remains incomplete (T06–T09).
-See [host/guest build and install contracts](docs/host-guest-images.md) and
+Controller/proxy/lifecycle/helper and local evidence/proposal integration are
+implemented with isolated local fixture checks; target KVM/systemd/runner gates
+are not passed. Host-only offline storage export/reader and exclusive-owner
+retention are implemented; real storage IAM/retention remain T17 gates. Existing
+agent/provider command installation and selection are deployment inputs under the
+approved plan; actual development/assistant Hello World remains T18.
+See the [complete delivery/operations runbook](docs/delivery-runbook.md),
+[host/guest build and install contracts](docs/host-guest-images.md) and
 [build foundation](docs/build-foundation.md). The flake preserves module exports
 `common`, `proxmoxGuest`, `piGateway`, `fireactionsProxmox`, and adds
 `nixosConfigurations.fireactions-proxmox`. Factory SSH and manager startup are off;

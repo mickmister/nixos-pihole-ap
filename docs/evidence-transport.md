@@ -99,6 +99,13 @@ logs = collector.read(scope, 'logs.jsonl')
 
 ## Storage and reporter separation
 
+The production host currently uses local collection; explicit offline terminal
+report export/readback now has a bounded S3-compatible AWS CLI implementation,
+packaged as `fireactions-evidence-storage`. See [provider storage](provider-storage.md)
+for its exact restricted keys, separate reader, conditional create and unknown
+remote-durability semantics. This does not substitute a remote store into guest ACK
+or automatically activate remote publication. T17 remains required.
+
 `Store` is the narrow actual public adapter contract: `put(key, data: bytes)` and
 `get(key, limit: int)->bytes`, raising on failure. Trusted host can pass an existing
 `project-cache.S3` instance without introducing an AWS integration framework.

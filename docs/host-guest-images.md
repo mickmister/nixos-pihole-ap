@@ -12,12 +12,17 @@ not OCI-layout directories). Containerd imports them directly. The three image
 identities are distinct; development and assistant currently contain the same
 baseline tools, not a provider-specific coding agent. No provider is selected.
 
-**Acceptance is partial.** Local evaluation and kernel configuration generation
-are observed; final ELF, rootfs build, ordinary VM boot and Firecracker/MMDS/
-VSOCK boot remain pendingCI. The fixture runs the real packaged FA agent and
-real pinned GitHub runner, not an echo runner. It does NOT yet invoke the T09
-helper; fixture acceptance is pendingT09. The full T06/T08 controller, policy
-proxies, lifecycle integration and crash proof are missing, not merely disabled.
+**Acceptance is partial.** Local evaluation, kernel configuration and namespace-isolated
+production controller/FA Pool fixture checks are observed; final integrated image
+artifacts and ordinary boots require exact-head CI. Firecracker/MMDS/VSOCK/KVM,
+installed systemd and real runner/provider execution remain target gates. The
+fixture uses a packaged helper-controlled agent; development/assistant use the
+packaged FA agent. All profiles contain the pinned runner, real job-start hook
+and pre-run `.env` startup. Controller, supervisor, policy proxies and mandatory
+local evidence adapter are implemented and locally tested, not absent. This is
+not a claim that the target lifecycle or published remote actions are active.
+See [delivery runbook](delivery-runbook.md) for the complete bundle and explicit
+missing implementations (including provider storage and provider-specific agent).
 
 Build with `nix build .#host-qcow2` etc. CI builds required outputs without
 continue-on-error, inspects actual ELF and image layers, checks the QCOW2, and
@@ -45,19 +50,25 @@ on CONFIG_MODULES, so module capability is enabled, but **zero =m drivers**
 are selected. This preserves requirements rather than silently dropping JIT or
 kprobes to claim a no-modules kernel. A local const-correctness patch repairs
 libbpf's remaining C23 strchr qualifier build error; warnings are not disabled.
-The bounded local 12-minute attempt did not finish ELF compilation; this is
-pendingCI, not a kernel-build PASS or proven CI speedup.
-The installed kernel output must contain an actual x86_64 ELF `vmlinux`.
+Real CI run 48493224633 compiled/installed/fixed up this kernel but failed to
+copy `result-fireactions-kernel/vmlinux`: locked nixpkgs relocates the ELF into
+`dev`. The corrected `overrideAttrs` appends publication from the relocated
+`$buildRoot/vmlinux` into the main output, after the original postInstall and
+empty-module `xargs -r` repair. The ineffective `override` argument is removed.
+The required CI rerun must verify the main output's actual x86_64 ELF and BTF;
+this source correction is not a local kernel rebuild or ordinary boot PASS.
 The SDK alone supplies `ip=` for eth0; DHCP/networkd do not overwrite it.
 Actual IP autoconfig/MMDS reachability is not yet proven.
 
 The systemd agent uses the **same package** as the host manager. The real runner
 is at `/opt/runner/run.sh`, owned state is `/opt/runner`, and RUNNER_ROOT is set
 explicitly despite FA's deliberately sparse process environment. Agent gRPC
-uses VSOCK 9001. T09 owns `/opt/fireactions/hooks/job-started` and must atomically
-insert `ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/fireactions/hooks/job-started` in
-`/opt/runner/.env` **before run.sh starts**; the image does not ship a fake hook
-or claim this ordering is already integrated. No keys or JIT credentials ship.
+uses VSOCK 9001. `/opt/fireactions/hooks/job-started` invokes the packaged
+admission helper. The runner wrapper invokes `startup.py` to atomically prepare
+`/opt/runner/.env` **before run.sh starts**, exporting the hook, proxies and
+credential-free evidence endpoint. Local contracts exercise this implementation;
+real runner hook ordering remains a target acceptance test. No keys or JIT
+credentials ship.
 
 ## Factory import and persistent boundaries
 
@@ -102,8 +113,9 @@ It never runs at boot and never wipes signatures to make a disk look blank.
 It creates VG `fireactions`, thinpool mapper `fireactions-thinpool`, 75% VG data,
 1GiB metadata plus spare, retaining free extents for emergency growth. Stop
 allocation at data >=80%, metadata >=70%, or VG reserve <10%; startup preflight
-actually checks these. **T08 must call the same check before every allocation**;
-startup alone does not implement ongoing capacity admission. Operator must
+actually checks these. The controller calls the same storage check before allocation; startup alone
+would not implement ongoing capacity admission. Real thinpool thresholds still
+require target storage verification. Operator must
 monitor/extend while drained, never run an automatic 100%FREE allocation.
 
 Runtime containerd 1.7 configures devmapper for FA use; other built-in
@@ -112,17 +124,22 @@ snapshotters are not disabled (CRI is disabled), root `/var/lib/fireactions/cont
 `fireactions-thinpool`, 8GB writable base snapshots. Import archives with:
 
 ```
-ctr --address /run/fireactions-containerd/containerd.sock --namespace fireactions images import guest-fixture.tar.gz
+ctr --address /run/fireactions-containerd/containerd.sock --namespace fireactions images import --no-unpack --digests guest-fixture.tar.gz
 ctr --address /run/fireactions-containerd/containerd.sock --namespace fireactions images ls
 # Select the imported exact sha256 digest, never a mutable remote tag.
-ctr --address /run/fireactions-containerd/containerd.sock --namespace fireactions images unpack --snapshotter devmapper IMAGE@sha256:DIGEST
+mkdir -p /mnt/fireactions-inspect
+ctr --address /run/fireactions-containerd/containerd.sock --namespace fireactions images mount --snapshotter devmapper IMAGE@sha256:DIGEST /mnt/fireactions-inspect
+# Inspect /mnt/fireactions-inspect/sbin/init, then:
+ctr --address /run/fireactions-containerd/containerd.sock --namespace fireactions images unmount /mnt/fireactions-inspect
 ```
 
-Confirm `ctr images unpack --help` against packaged 1.7: if unavailable use
-`ctr images mount --snapshotter devmapper IMAGE@sha256:DIGEST /mnt/inspect`,
-inspect, then `ctr images unmount /mnt/inspect`. FA's Never/GetImage path does
-not unpack, so explicit unpack via actual containerd API is mandatory before
-using that policy. Real devmapper import/unpack remains a runtime acceptance
+The actual packaged 1.7.36 CLI has **no `images unpack` command** (independently
+checked). `images mount --snapshotter devmapper` performs unpack through the
+containerd API before mounting; unmount removes the temporary mount, not image
+content. Import with `--no-unpack` avoids accidentally unpacking with a default
+snapshotter. Digest references come from `images ls`, not the tar SHA256 or
+Docker config ID. FA's Never/GetImage path does not unpack, so explicit devmapper
+unpack is mandatory before using that policy. See the runbook for content checks. Real devmapper import/unpack remains a runtime acceptance
 gate, not inferred from archive inspection.
 
 Supply root0600 `config-input.json` and external `github-app.pem` under root0700
@@ -144,21 +161,20 @@ preflight no longer relies on that parser for the deployment boundary.
 
 ## Independent supervisor seam
 
-`fireactions.target` is not auto-started. Manager requires containerd and the
-independent supervisor; preflight also requires KVM, healthy storage, protected
-runtime files and controller socket. A missing controller cannot be relabeled a
-ready disabled appliance. The supervisor consumes bounded root0600 atomic JSON
-progress at `/run/fireactions-supervisor/progress.json`, validates manager PID
-and proc start ticks, monotonic progress and immutable CLOCK_BOOTTIME hard
-deadline <=1h. T08 must advance sequence only after real reconciliation. A
-stale progress interval >=4s, process loss, epoch/deadline mutation, invalid file
-or expiry installs an independent nft input/forward deny on `fa*` then stops the
-manager. Every nft/systemctl call has a one-second timeout. A dedicated table is
-atomically replaced to reconcile empty/partial state without a visible permissive
-interval, then exact hook/priority/drop rules are verified. Manager stop is
-attempted even if nft fails/times out; failure propagates, never false success.
-The emergency fence is terminal, not a grant/renew path. On supervisor
-SIGKILL, only **kernel timed permits <=5s** can guarantee revocation: T08 must
-supply and test them. This is not an After= crash-revocation claim, nor the full
-5s detection + 5s established-flow termination proof. Controller startup must
-reconcile/reap old generations before operator removal of emergency fence.
+`fireactions.target` is not auto-started. Manager requires containerd, controller
+and independent supervisor; preflight requires KVM, healthy storage, protected
+runtime files and controller socket. The actual supervisor consumes bounded
+root0600 atomic JSON at `/run/fireactions-attachment/progress.json`, checks a
+fresh epoch, monotonic reconciliation sequence, controller liveness, per-generation
+fixed CLOCK_BOOTTIME ceilings, manager PID/start ticks and immutable identities.
+A supervisor restart cannot renew the same epoch. Controller progress stalls
+>=3s or supervisor scheduling gaps >=2s fail closed. It renews three-second
+kernel ingress, proxy-output and reply sets; terminal TAP/UID sets independently
+dominate stale renewal. On failure it withdraws all three grant sets atomically
+and attempts the independent nonblocking systemd stop with a one-second bound.
+Even if userspace fails, existing kernel timers expire. Emergency is terminal,
+not a grant path, and retains uncertain resources in quarantine until controlled
+restart/reconciliation. Local isolated packets and actual daemon fault suites
+exercise cessation (about3.4s worst retained sample); this is not an After=
+dependency claim or proof under target KVM/systemd load. Do not clear terminal
+fences or delete the ledger to get past a busy old TAP owner.

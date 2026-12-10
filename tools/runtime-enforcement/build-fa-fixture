@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Never modify sibling source. CI can point FA_SOURCE at unpacked patched src.
+root=$(cd "$(dirname "$0")/../.." && pwd)
+source=${FA_SOURCE:-$root/../fireactions}
+work=$(mktemp -d /tmp/fa-runtime-build.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+cp -a "$source/." "$work/"
+cp "$root/tests/runtime-enforcement/fa_fixture_test.go" "$work/server/runtime_external_test.go"
+cd "$work"
+go test -c -o "${1:?absolute output test binary required}" ./server
