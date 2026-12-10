@@ -1,0 +1,2039 @@
+diff --git a/server/machine.go b/server/machine.go
+index 6264f13..ea7804f 100644
+--- a/server/machine.go
++++ b/server/machine.go
+@@ -18,10 +18,15 @@ import (
+ type Machine struct {
+ 	*firecracker.Machine
+ 
+-	Name      string
+-	RunnerID  int64
+-	Pool      string
+-	CreatedAt time.Time
++	Name       string
++	RunnerID   int64
++	Pool       string
++	CreatedAt  time.Time
++	Generation string
++	HostEpoch  string
++	attachment *attachmentLease
++	registrar  runnerRegistrar
++	stopVMM    func() error
+ 
+ 	vsockCID    uint32
+ 	vsockPath   string
+@@ -31,6 +36,14 @@ type Machine struct {
+ 	vmmCancel   context.CancelFunc
+ }
+ 
++// StopVMM uses the same resource adapter in production and injected tests.
++func (m *Machine) StopVMM() error {
++	if m.stopVMM != nil {
++		return m.stopVMM()
++	}
++	return m.Machine.StopVMM()
++}
++
+ func (m *Machine) ConnectToGuestAgent(ctx context.Context) (*grpc.ClientConn, agentv1.AgentServiceClient, error) {
+ 	dialer := func(ctx context.Context, addr string) (net.Conn, error) {
+ 		return vsock.DialContext(ctx, m.vsockPath, 9001)
+diff --git a/server/pool.go b/server/pool.go
+index 92a97ad..83b9777 100644
+--- a/server/pool.go
++++ b/server/pool.go
+@@ -2,17 +2,18 @@ package server
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net"
+ 	"os"
+ 	"path/filepath"
++	"strings"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/containerd/containerd"
+-	"github.com/containerd/containerd/leases"
+ 	"github.com/containerd/containerd/mount"
+ 	"github.com/containerd/errdefs"
+ 	"github.com/containerd/log"
+@@ -24,8 +25,6 @@ import (
+ 	"github.com/opencontainers/image-spec/identity"
+ 	"github.com/rs/zerolog"
+ 	"github.com/sirupsen/logrus"
+-
+-	githubv63 "github.com/google/go-github/v63/github"
+ )
+ 
+ const (
+@@ -53,6 +52,9 @@ type Pool struct {
+ 	ctx            context.Context
+ 	cancel         context.CancelFunc
+ 	nextCID        *atomic.Uint32
++	attachments    attachmentController
++	registrar      runnerRegistrar   // nil in production; tests inject only registration
++	resources      *machineResources // private fault-injection seam, nil in production
+ 	l              *sync.Mutex
+ }
+ 
+@@ -83,7 +85,10 @@ func (p *PoolConfig) UnmarshalYAML(unmarshal func(interface{}) error) error {
+ }
+ 
+ // NewPool creates a new Pool.
+-func NewPool(logger *zerolog.Logger, config *PoolConfig, github *github.Client, imageManager *imageManager, containerdClient *containerd.Client, nextCID *atomic.Uint32) (*Pool, error) {
++func NewPool(logger *zerolog.Logger, config *PoolConfig, github *github.Client, imageManager *imageManager, containerdClient *containerd.Client, nextCID *atomic.Uint32, attachments attachmentController) (*Pool, error) {
++	if attachments == nil {
++		return nil, fmt.Errorf("manager-owned attachment client is mandatory")
++	}
+ 	l := logger.With().Str("pool", config.Name).Logger()
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+@@ -104,6 +109,7 @@ func NewPool(logger *zerolog.Logger, config *PoolConfig, github *github.Client,
+ 		ctx:          ctx,
+ 		cancel:       cancel,
+ 		nextCID:      nextCID,
++		attachments:  attachments,
+ 	}
+ 
+ 	p.replicas.Store(int32(config.Replicas))
+@@ -200,8 +206,6 @@ func (p *Pool) Stop() {
+ 		p.logger.Warn().Msg("Timeout waiting for Run() to exit")
+ 	}
+ 
+-	p.logger.Debug().Msgf("Stopping %d machines in pool %s", len(p.machines), p.config.Name)
+-
+ 	p.machinesMu.Lock()
+ 	machines := make([]*Machine, 0, len(p.machines))
+ 	for _, machine := range p.machines {
+@@ -209,10 +213,13 @@ func (p *Pool) Stop() {
+ 	}
+ 	p.machinesMu.Unlock()
+ 
++	p.logger.Debug().Msgf("Stopping %d machines in pool %s", len(machines), p.config.Name)
++
+ 	// Stop all machines - cleanup goroutines will handle the rest
+ 	for _, machine := range machines {
+ 		runnerName := machine.Cfg.VMID
+ 
++		p.revokeMachine(machine, "manager_shutdown")
+ 		err := machine.StopVMM()
+ 		if err != nil {
+ 			p.logger.Error().Err(err).Msgf("Failed to stop Firecracker VM %s", runnerName)
+@@ -238,6 +245,9 @@ func (p *Pool) Stop() {
+ 
+ // GetDir returns the directory where the pool sockets and logs are stored.
+ func (p *Pool) GetDir() string {
++	if p.resources != nil && p.resources.directory != "" {
++		return p.resources.directory
++	}
+ 	return fmt.Sprintf("/var/lib/fireactions/pools/%s", p.config.Name)
+ }
+ 
+@@ -409,20 +419,25 @@ func (p *Pool) GetMachine(name string) (*Machine, error) {
+ 	return machine, nil
+ }
+ 
+-func (p *Pool) createMachine(ctx context.Context) error {
+-	image, err := p.imageManager.ensureImage(
+-		ctx,
+-		p.config.Runner.Image,
+-		p.config.Runner.ImagePullPolicy,
+-	)
++func (p *Pool) createMachine(ctx context.Context) (resultErr error) {
++	// Mandatory by construction, with no legacy CNI fallback or YAML bypass.
++	if p.attachments == nil {
++		return fmt.Errorf("trusted attachment controller is mandatory")
++	}
++	for _, arg := range strings.Fields(p.config.Firecracker.KernelArgs) {
++		if strings.HasPrefix(arg, "ip=") {
++			return fmt.Errorf("kernel ip= is owned by trusted static attachment")
++		}
++	}
++	r := p.machineResources()
++	image, err := r.ensureImage(ctx)
+ 	if err != nil {
+ 		return fmt.Errorf("ensuring image: %w", err)
+ 	}
+ 
+ 	runnerName := fmt.Sprintf("%s-%s", p.config.Runner.Name, stringid.New())
+ 
+-	leaseCtx, leaseCtxCancel, err := p.containerd.WithLease(ctx,
+-		leases.WithID(fmt.Sprintf("fireactions/pools/%s/%s", p.config.Name, runnerName)))
++	leaseCtx, leaseCtxCancel, err := r.lease(ctx, runnerName)
+ 	if err != nil {
+ 		return fmt.Errorf("containerd: creating lease: %w", err)
+ 	}
+@@ -438,19 +453,19 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 		}
+ 	}()
+ 
+-	snapshotMounts, err := p.createSnapshot(leaseCtx, image, runnerName)
++	snapshotMounts, err := r.snapshot(leaseCtx, image, runnerName)
+ 	if err != nil {
+ 		return fmt.Errorf("containerd: creating snapshot: %w", err)
+ 	}
+ 
+-	machineLogFile, err := os.Create(filepath.Join(p.GetDir(), fmt.Sprintf("%s.log", runnerName)))
++	machineLogFile, err := r.openLog(filepath.Join(p.GetDir(), fmt.Sprintf("%s.log", runnerName)))
+ 	if err != nil {
+ 		return fmt.Errorf("creating log file: %w", err)
+ 	}
+ 	defer func() {
+ 		if !machineCreated {
+ 			machineLogFile.Close()
+-			p.removeMachineFiles(runnerName, ".sock", ".vsock")
++			p.removeMachineFiles(runnerName, ".log", ".firecracker.log", ".sock", ".vsock")
+ 		}
+ 	}()
+ 
+@@ -484,17 +499,26 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 		rootfsDrive.RateLimiter = rootfsConfig.RateLimiter.toSDK()
+ 	}
+ 
+-	networkInterface := firecracker.NetworkInterface{
+-		AllowMMDS:        true,
+-		CNIConfiguration: &firecracker.CNIConfiguration{NetworkName: "fireactions", IfName: "eth0", ConfDir: "/etc/cni/net.d", BinPath: []string{"/opt/cni/bin"}},
++	allocation, err := p.attachments.Allocate(ctx, p.config.Name, runnerName)
++	if err != nil {
++		return fmt.Errorf("trusted attachment allocation: %w", err)
+ 	}
++	defer func() {
++		if !machineCreated {
++			if err := revokeAttachment(p.attachments, allocation, "start_failed"); err != nil {
++				p.logger.Error().Err(err).Msg("Attachment cleanup uncertain; controller must quarantine")
++				resultErr = errors.Join(resultErr, fmt.Errorf("attachment cleanup unconfirmed; reconciliation required: %w", err))
++			}
++		}
++	}()
++	networkInterface := allocation.network()
+ 
+ 	if networkInterfaceConfig := p.config.Firecracker.NetworkInterface; networkInterfaceConfig != nil {
+ 		networkInterface.InRateLimiter = networkInterfaceConfig.InRateLimiter.toSDK()
+ 		networkInterface.OutRateLimiter = networkInterfaceConfig.OutRateLimiter.toSDK()
+ 	}
+ 
+-	fcMachine, err := firecracker.NewMachine(ctx, firecracker.Config{
++	fcMachine, err := r.newMachine(ctx, firecracker.Config{
+ 		VMID:            runnerName,
+ 		SocketPath:      filepath.Join(p.GetDir(), fmt.Sprintf("%s.sock", runnerName)),
+ 		KernelImagePath: p.config.Firecracker.KernelImagePath,
+@@ -516,30 +540,16 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 		return fmt.Errorf("firecracker: creating machine: %w", err)
+ 	}
+ 
+-	target, err := p.config.Runner.target()
+-	if err != nil {
+-		return err
+-	}
+-	installationID := p.installationID.Load()
+-	if installationID == 0 {
+-		installation, err := target.installation(ctx, p.github.Client)
+-		if err != nil {
+-			return fmt.Errorf("github: %w", err)
+-		}
+-		installationID = installation.GetID()
+-
+-		p.installationID.Store(installationID)
+-	}
+-
+-	client := p.github.Installation(installationID)
+-	jitConfig, err := target.jit(ctx, client, &githubv63.GenerateJITConfigRequest{
+-		Name:          runnerName,
+-		RunnerGroupID: p.config.Runner.GroupID,
+-		Labels:        p.config.Runner.Labels,
+-	})
++	registrar := p.registrationProvider()
++	jitConfig, err := registrar.Register(ctx, runnerName)
+ 	if err != nil {
+ 		return fmt.Errorf("github: %w", err)
+ 	}
++	defer func() {
++		if !machineCreated {
++			registrar.Remove(runnerName, jitConfig.GetRunner().GetID())
++		}
++	}()
+ 
+ 	metadata := map[string]interface{}{"latest": map[string]interface{}{"meta-data": deepcopy.Map(p.config.Firecracker.Metadata)}}
+ 	metadata["latest"].(map[string]interface{})["meta-data"].(map[string]interface{})["fireactions"] = map[string]interface{}{
+@@ -552,10 +562,9 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 	fcMachine.Handlers.FcInit = fcMachine.Handlers.FcInit.Append(firecracker.NewSetMetadataHandler(metadata))
+ 
+ 	vmmCtx, vmmCancel := context.WithCancel(p.ctx)
+-	if err := startRegisteredRunner(func() error { return fcMachine.Start(vmmCtx) }, func() {
+-		p.deleteGitHubRunner(runnerName, jitConfig.GetRunner().GetID())
+-	}); err != nil {
+-		vmmCancel()
++	if err := startAttachedMachine(vmmCtx, p.attachments, allocation,
++		func() error { return r.start(vmmCtx, fcMachine) },
++		func() { _ = r.stop(fcMachine); vmmCancel() }); err != nil {
+ 		return fmt.Errorf("firecracker: starting machine: %w", err)
+ 	}
+ 
+@@ -576,6 +585,11 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 		leaseCancel: leaseCtxCancel,
+ 		vmmCtx:      vmmCtx,
+ 		vmmCancel:   vmmCancel,
++		Generation:  allocation.Generation,
++		HostEpoch:   allocation.Epoch,
++		attachment:  allocation,
++		registrar:   registrar,
++		stopVMM:     func() error { return r.stop(fcMachine) },
+ 	}
+ 
+ 	p.machinesMu.Lock()
+@@ -589,7 +603,7 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 
+ 		waitDone := make(chan error, 1)
+ 		go func() {
+-			waitDone <- machine.Wait(context.Background())
++			waitDone <- r.wait(context.Background(), fcMachine)
+ 		}()
+ 
+ 		var lifetimeExpired <-chan time.Time
+@@ -601,8 +615,9 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 
+ 		select {
+ 		case <-waitDone:
+-			// Machine exited normally
++			p.revokeMachine(machine, "exit")
+ 		case <-lifetimeExpired:
++			p.revokeMachine(machine, "lifetime")
+ 			p.logger.Warn().Msgf("Firecracker VM %s reached max lifetime %s, stopping", runnerName, p.config.MaxLifetime)
+ 			if err := machine.StopVMM(); err != nil {
+ 				p.logger.Warn().Err(err).Msgf("Failed to stop Firecracker VM %s", runnerName)
+@@ -614,6 +629,7 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 				p.logger.Warn().Msgf("Timeout waiting for machine %s to exit after max lifetime", runnerName)
+ 			}
+ 		case <-p.ctx.Done():
++			p.revokeMachine(machine, "manager_shutdown")
+ 			// Pool is stopping, wait up to 30s for machine to fully exit
+ 			select {
+ 			case <-waitDone:
+@@ -633,7 +649,7 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 		machine.logFile.Close()
+ 		p.removeMachineFiles(runnerName, ".log", ".firecracker.log", ".sock", ".vsock")
+ 
+-		p.deleteGitHubRunner(runnerName, machine.RunnerID)
++		machine.registrar.Remove(runnerName, machine.RunnerID)
+ 
+ 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+ 		defer cancel()
+@@ -680,6 +696,7 @@ func (p *Pool) deleteMachine(_ context.Context) error {
+ 	delete(p.machines, targetName)
+ 	p.machinesMu.Unlock()
+ 
++	p.revokeMachine(targetMachine, "delete")
+ 	err := targetMachine.StopVMM()
+ 	if err != nil {
+ 		p.logger.Warn().Err(err).Msgf("Failed to stop VM %s", targetName)
+diff --git a/server/server.go b/server/server.go
+index 992bc21..0e3f32b 100644
+--- a/server/server.go
++++ b/server/server.go
+@@ -30,6 +30,7 @@ type Server struct {
+ 	github        *github.Client
+ 	containerd    *containerd.Client
+ 	imageManager  *imageManager
++	attachments   attachmentController // shared for manager lifetime, including recreated pools
+ 	l             *sync.Mutex
+ 	logger        *zerolog.Logger
+ 	nextCID       atomic.Uint32 // Global VSOCK CID counter (starts at 3)
+@@ -77,16 +78,17 @@ func New(config *Config, opts ...Opt) (*Server, error) {
+ 	)
+ 
+ 	s := &Server{
+-		config:     config,
+-		grpcServer: grpcServer,
+-		pools:      make(map[string]*Pool),
+-		github:     github,
+-		containerd: containerdClient,
+-		l:          &sync.Mutex{},
+-		logger:     &logger,
+-		version:    fireactions.Version,
+-		commit:     fireactions.Commit,
+-		date:       fireactions.Date,
++		config:      config,
++		attachments: newAttachmentClient(),
++		grpcServer:  grpcServer,
++		pools:       make(map[string]*Pool),
++		github:      github,
++		containerd:  containerdClient,
++		l:           &sync.Mutex{},
++		logger:      &logger,
++		version:     fireactions.Version,
++		commit:      fireactions.Commit,
++		date:        fireactions.Date,
+ 	}
+ 
+ 	// Initialize CID counter (CID 2 is reserved for host, start at 3)
+@@ -134,7 +136,7 @@ func (s *Server) Run(ctx context.Context) error {
+ 	}()
+ 
+ 	for _, poolConfig := range s.config.Pools {
+-		pool, err := NewPool(s.logger, poolConfig, s.github, s.imageManager, s.containerd, &s.nextCID)
++		pool, err := NewPool(s.logger, poolConfig, s.github, s.imageManager, s.containerd, &s.nextCID, s.attachments)
+ 		if err != nil {
+ 			return fmt.Errorf("creating pool: %w", err)
+ 		}
+diff --git a/server/attachment.go b/server/attachment.go
+new file mode 100644
+index 0000000..473caa6
+--- /dev/null
++++ b/server/attachment.go
+@@ -0,0 +1,519 @@
++package server
++
++// Trusted host-only attachment protocol v1. This is NOT guest admission.
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"crypto/rand"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"path/filepath"
++	"regexp"
++	"sync"
++	"syscall"
++	"time"
++	"unicode/utf8"
++
++	firecracker "github.com/firecracker-microvm/firecracker-go-sdk"
++)
++
++const attachmentSocket = "/run/fireactions-attachment/control.sock"
++
++var hexID = regexp.MustCompile(`^[0-9a-f]{32}$`)
++var poolID = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
++var instanceID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
++var tapID = regexp.MustCompile(`^fa[0-9a-f]{12}$`)
++
++type attachmentRequest struct {
++	V          int    `json:"v"`
++	Op         string `json:"op"`
++	RequestID  string `json:"request_id"`
++	Epoch      string `json:"host_epoch,omitempty"`
++	Pool       string `json:"pool,omitempty"`
++	Instance   string `json:"instance,omitempty"`
++	Generation string `json:"generation,omitempty"`
++	Reason     string `json:"reason,omitempty"`
++}
++type attachmentData struct {
++	Tap           string `json:"tap"`
++	Host          string `json:"host_ipv4"`
++	Guest         string `json:"guest_ipv4"`
++	Prefix        int    `json:"prefix"`
++	MAC           string `json:"guest_mac"`
++	IfName        string `json:"ifname"`
++	MMDS          string `json:"mmds_ipv4"`
++	MMDSVersion   string `json:"mmds_version"`
++	MMDSInterface string `json:"mmds_iface_id"`
++	ProxyPort     int    `json:"proxy_port"`
++	AdmissionPort int    `json:"admission_port"`
++}
++type attachmentLimits struct {
++	Boot      int64 `json:"boot_remaining_ms"`
++	Bootstrap int64 `json:"bootstrap_remaining_ms"`
++	Active    int64 `json:"active_max_ms"`
++}
++type attachmentResponse struct {
++	V          int               `json:"v"`
++	RequestID  string            `json:"request_id"`
++	OK         bool              `json:"ok"`
++	Epoch      string            `json:"host_epoch"`
++	Generation string            `json:"generation,omitempty"`
++	Attachment *attachmentData   `json:"attachment,omitempty"`
++	Limits     *attachmentLimits `json:"limits,omitempty"`
++	State      string            `json:"state,omitempty"`
++	Binding    string            `json:"request_binding,omitempty"`
++	Error      string            `json:"error,omitempty"`
++}
++
++type attachmentController interface {
++	Allocate(context.Context, string, string) (*attachmentLease, error)
++	Started(context.Context, *attachmentLease) error
++	Revoke(context.Context, *attachmentLease, string) error
++}
++
++type attachmentLease struct {
++	Epoch, Generation string
++	Data              attachmentData
++	// Keep the same request/body across timeout retries, including later cleanup.
++	mu            sync.Mutex
++	revokeRequest *attachmentRequest
++	revoked       bool
++}
++
++// No config path or bypass option: production always uses this root socket.
++type unixAttachmentClient struct {
++	path       string // private test seam; production is the fixed constant above
++	slots      chan struct{}
++	mu         sync.Mutex
++	identities map[string]bool
++	// Test-only filesystem seam for synthetic sockets beneath writable /tmp.
++	// nil always enforces the full production ancestry check; peer auth remains real.
++	verifyPath func(string) error
++}
++
++func newAttachmentClient() *unixAttachmentClient {
++	return &unixAttachmentClient{path: attachmentSocket, slots: make(chan struct{}, 8), identities: make(map[string]bool)}
++}
++func newRequest(op string) attachmentRequest {
++	var id [16]byte
++	if _, err := rand.Read(id[:]); err != nil {
++		panic("host entropy unavailable")
++	}
++	return attachmentRequest{V: 1, Op: op, RequestID: hex.EncodeToString(id[:])}
++}
++
++// Reject symlink/replaceable ancestry and a non-root peer. Root itself is trusted.
++func protectedSocket(path string) error {
++	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
++		return errors.New("invalid control socket path")
++	}
++	for current := path; ; current = filepath.Dir(current) {
++		info, err := os.Lstat(current)
++		if err != nil {
++			return err
++		}
++		stat, ok := info.Sys().(*syscall.Stat_t)
++		if !ok || stat.Uid != 0 || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0022 != 0 {
++			return errors.New("untrusted control socket ancestry")
++		}
++		if current == path {
++			if info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 {
++				return errors.New("control socket must be root 0600")
++			}
++		} else if !info.IsDir() {
++			return errors.New("invalid socket ancestry")
++		}
++		if current == filepath.Dir(path) && info.Mode().Perm() != 0700 {
++			return errors.New("control socket parent must be 0700")
++		}
++		if current == "/" {
++			break
++		}
++	}
++	return nil
++}
++func rootPeer(conn *net.UnixConn) error {
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return err
++	}
++	var peerErr error
++	err = raw.Control(func(fd uintptr) {
++		cred, e := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
++		if e != nil {
++			peerErr = e
++		} else if cred.Uid != 0 {
++			peerErr = errors.New("controller peer is not root")
++		}
++	})
++	if err != nil {
++		return err
++	}
++	return peerErr
++}
++
++// Validate duplicate keys and depth BEFORE decoding to typed exact-field structs.
++func strictFrame(data []byte, out interface{}) error {
++	if len(data) == 0 || len(data) > 4095 || data[0] != '{' || !utf8.Valid(data) {
++		return errors.New("invalid response frame")
++	}
++	dec := json.NewDecoder(bytes.NewReader(data))
++	var walk func(int) error
++	walk = func(depth int) error {
++		if depth > 4 {
++			return errors.New("response depth")
++		}
++		t, e := dec.Token()
++		if e != nil {
++			return e
++		}
++		d, ok := t.(json.Delim)
++		if !ok {
++			return nil
++		}
++		if d == '{' {
++			seen := map[string]bool{}
++			for dec.More() {
++				k, e := dec.Token()
++				if e != nil {
++					return e
++				}
++				s, ok := k.(string)
++				if !ok || seen[s] {
++					return errors.New("duplicate key")
++				}
++				seen[s] = true
++				if e = walk(depth + 1); e != nil {
++					return e
++				}
++			}
++		} else if d == '[' {
++			return errors.New("arrays not in protocol")
++		} else {
++			return errors.New("invalid delimiter")
++		}
++		_, e = dec.Token()
++		return e
++	}
++	if err := walk(0); err != nil {
++		return err
++	}
++	if _, err := dec.Token(); err != io.EOF {
++		return errors.New("trailing response")
++	}
++	dec = json.NewDecoder(bytes.NewReader(data))
++	dec.DisallowUnknownFields()
++	return dec.Decode(out)
++}
++
++func (c *unixAttachmentClient) call(ctx context.Context, req attachmentRequest) (attachmentResponse, error) {
++	var result attachmentResponse
++	select {
++	case c.slots <- struct{}{}:
++		defer func() { <-c.slots }()
++	default:
++		return result, errors.New("attachment client busy")
++	}
++	data, err := json.Marshal(req)
++	if err != nil || len(data)+1 > 4096 {
++		return result, errors.New("request bound")
++	}
++	// Retain only exact authenticated identity fields, independently of full
++	// attachment parsing. Unknown/lost replies never fabricate a cleanup target.
++	var known attachmentResponse
++	ambiguous := false
++	// At most two attempts, always identical ID/body. No new allocation on lost ACK.
++	for attempt := 0; attempt < 2; attempt++ {
++		result = attachmentResponse{}
++		err = c.exchange(ctx, append(data, '\n'), &result)
++		if req.Op == "allocate" && result.V == 1 && result.OK && result.RequestID == req.RequestID && result.Epoch == req.Epoch && hexID.MatchString(result.Generation) {
++			if known.Generation != "" && known.Generation != result.Generation {
++				ambiguous = true
++			}
++			known = result
++		}
++		if err == nil {
++			if ambiguous {
++				return attachmentResponse{}, errors.New("attachment outcome ambiguous; reconciliation required")
++			}
++			if result.V != 1 || result.RequestID != req.RequestID || !hexID.MatchString(result.Epoch) {
++				err = errors.New("invalid response identity")
++				break
++			}
++			if !result.OK {
++				switch result.Error {
++				case "MALFORMED", "VERSION", "INVALID", "STALE_EPOCH", "CONFLICT", "UNKNOWN_POOL", "NOT_FOUND", "TERMINAL", "BUSY", "UNAVAILABLE":
++					err = fmt.Errorf("attachment controller: %s", result.Error)
++				default:
++					err = errors.New("unknown controller error code")
++				}
++				break
++			}
++			if result.Error != "" || (req.Op != "hello" && result.Epoch != req.Epoch) {
++				err = errors.New("invalid response epoch/error")
++				break
++			}
++			return result, nil
++		}
++		if ctx.Err() != nil {
++			break
++		}
++	}
++	if ambiguous {
++		return attachmentResponse{}, errors.New("attachment outcome ambiguous; reconciliation required")
++	}
++	if known.Generation != "" {
++		result = known
++	} else {
++		result = attachmentResponse{}
++	}
++	return result, fmt.Errorf("attachment outcome uncertain: %w", err)
++}
++func (c *unixAttachmentClient) exchange(ctx context.Context, data []byte, out *attachmentResponse) error {
++	verify := c.verifyPath
++	if verify == nil {
++		verify = protectedSocket
++	}
++	if err := verify(c.path); err != nil {
++		return err
++	}
++	opCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
++	defer cancel()
++	conn, err := (&net.Dialer{}).DialContext(opCtx, "unix", c.path)
++	if err != nil {
++		return err
++	}
++	defer conn.Close()
++	unix := conn.(*net.UnixConn)
++	if err = rootPeer(unix); err != nil {
++		return err
++	}
++	deadline, _ := opCtx.Deadline()
++	if err = conn.SetDeadline(deadline); err != nil {
++		return err
++	}
++	stop := context.AfterFunc(opCtx, func() { conn.Close() })
++	defer stop()
++	if _, err = io.Copy(conn, bytes.NewReader(data)); err != nil {
++		return err
++	}
++	reader := bufio.NewReaderSize(io.LimitReader(conn, 4097), 4097)
++	frame, err := reader.ReadBytes('\n')
++	if err != nil {
++		return err
++	}
++	if len(frame) > 4096 {
++		return errors.New("response frame bound")
++	}
++	// Protocol requires close; reject bytes after LF, even a second JSON object.
++	if _, err = reader.ReadByte(); err != io.EOF {
++		return errors.New("trailing response bytes or missing close")
++	}
++	var fields map[string]json.RawMessage
++	if err := strictFrame(frame[:len(frame)-1], &fields); err != nil {
++		return err
++	}
++	// Exact spellings only, no Go case-insensitive aliases. This minimal
++	// identity is for fencing ONLY, never permission to Start.
++	_ = json.Unmarshal(fields["v"], &out.V)
++	_ = json.Unmarshal(fields["request_id"], &out.RequestID)
++	_ = json.Unmarshal(fields["ok"], &out.OK)
++	_ = json.Unmarshal(fields["host_epoch"], &out.Epoch)
++	_ = json.Unmarshal(fields["generation"], &out.Generation)
++	var shape attachmentResponse
++	// Choose key sets from raw exact fields, not permissively decoded aliases.
++	shape.OK = out.OK
++	if _, ok := fields["attachment"]; ok {
++		shape.Attachment = &attachmentData{}
++	}
++	_ = json.Unmarshal(fields["state"], &shape.State)
++	required := []string{"v", "request_id", "ok", "host_epoch"}
++	if !shape.OK {
++		required = append(required, "error")
++	} else if shape.Attachment != nil {
++		required = append(required, "generation", "attachment", "limits")
++	} else if shape.State != "" {
++		required = append(required, "generation", "state")
++		if shape.State == "terminal" || shape.State == "reaped" {
++			required = append(required, "request_binding")
++		}
++	}
++	if len(fields) != len(required) {
++		return errors.New("wrong response fields")
++	}
++	for _, key := range required {
++		if len(fields[key]) == 0 || bytes.Equal(fields[key], []byte("null")) {
++			return errors.New("missing/null response field")
++		}
++	}
++	if shape.Attachment != nil {
++		var attachment, limits map[string]json.RawMessage
++		_ = json.Unmarshal(fields["attachment"], &attachment)
++		_ = json.Unmarshal(fields["limits"], &limits)
++		if err := exactFields(attachment, "tap", "host_ipv4", "guest_ipv4", "prefix", "guest_mac", "ifname", "mmds_ipv4", "mmds_version", "mmds_iface_id", "proxy_port", "admission_port"); err != nil {
++			return err
++		}
++		if err := exactFields(limits, "boot_remaining_ms", "bootstrap_remaining_ms", "active_max_ms"); err != nil {
++			return err
++		}
++	}
++	var decoded attachmentResponse
++	if err := strictFrame(frame[:len(frame)-1], &decoded); err != nil {
++		return err
++	}
++	*out = decoded
++	return nil
++}
++func exactFields(fields map[string]json.RawMessage, keys ...string) error {
++	if len(fields) != len(keys) {
++		return errors.New("wrong nested field set")
++	}
++	for _, key := range keys {
++		value, ok := fields[key]
++		if !ok || bytes.Equal(value, []byte("null")) {
++			return errors.New("missing/null nested field")
++		}
++	}
++	return nil
++}
++func (c *unixAttachmentClient) Allocate(ctx context.Context, pool, instance string) (*attachmentLease, error) {
++	if !poolID.MatchString(pool) || !instanceID.MatchString(instance) {
++		return nil, errors.New("invalid trusted allocation identity")
++	}
++	hello, err := c.call(ctx, newRequest("hello"))
++	if err != nil {
++		return nil, err
++	}
++	if hello.Generation != "" || hello.Attachment != nil || hello.Limits != nil || hello.State != "" || hello.Binding != "" {
++		return nil, errors.New("invalid hello fields")
++	}
++	req := newRequest("allocate")
++	req.Epoch = hello.Epoch
++	req.Pool = pool
++	req.Instance = instance
++	r, err := c.call(ctx, req)
++	if err != nil {
++		if r.V == 1 && r.OK && r.Epoch == req.Epoch && r.RequestID == req.RequestID && hexID.MatchString(r.Generation) {
++			return nil, c.rejectedAllocation(&attachmentLease{Epoch: r.Epoch, Generation: r.Generation}, err)
++		}
++		return nil, err
++	}
++	lease := &attachmentLease{Epoch: r.Epoch, Generation: r.Generation}
++	if r.Attachment != nil {
++		lease.Data = *r.Attachment
++	}
++	// Even malformed success with a valid generation must be fenced.
++	if err = validateAttachment(r); err != nil {
++		if hexID.MatchString(lease.Generation) {
++			return nil, c.rejectedAllocation(lease, err)
++		}
++		return nil, err
++	}
++	c.mu.Lock()
++	// Retain identities for the manager lifetime: controller must not reuse a live
++	// or uncertain identity. Bounded at 4096; restart reconciles via controller.
++	keys := []string{r.Epoch + "/" + r.Generation, "tap/" + lease.Data.Tap, "ip/" + lease.Data.Guest, "mac/" + lease.Data.MAC}
++	duplicate := len(c.identities)+len(keys) > 16384
++	for _, key := range keys {
++		duplicate = duplicate || c.identities[key]
++	}
++	if duplicate {
++		c.mu.Unlock()
++		return nil, c.rejectedAllocation(lease, errors.New("duplicate/exhausted attachment identity"))
++	}
++	for _, key := range keys {
++		c.identities[key] = true
++	}
++	c.mu.Unlock()
++	return lease, nil
++}
++func (c *unixAttachmentClient) rejectedAllocation(l *attachmentLease, cause error) error {
++	if err := c.cleanup(l, "start_failed"); err != nil {
++		return errors.Join(cause, fmt.Errorf("allocation cleanup unconfirmed (epoch %s generation %s); reconciliation required: %w", l.Epoch, l.Generation, err))
++	}
++	return cause
++}
++func validateAttachment(r attachmentResponse) error {
++	if !hexID.MatchString(r.Generation) || r.Attachment == nil || r.Limits == nil || r.State != "" || r.Binding != "" {
++		return errors.New("missing/extra allocation data")
++	}
++	a, l := r.Attachment, r.Limits
++	host, guest := net.ParseIP(a.Host).To4(), net.ParseIP(a.Guest).To4()
++	mac, err := net.ParseMAC(a.MAC)
++	if host == nil || guest == nil || host.String() != a.Host || guest.String() != a.Guest || !host.IsPrivate() || !guest.IsPrivate() || host[3]&3 != 1 || guest[3]&3 != 2 || !host.Mask(net.CIDRMask(30, 32)).Equal(guest.Mask(net.CIDRMask(30, 32))) || a.Prefix != 30 || !tapID.MatchString(a.Tap) || err != nil || len(mac) != 6 || mac[0]&3 != 2 || mac.String() != a.MAC || a.IfName != "eth0" || a.MMDS != "169.254.169.254" || a.MMDSVersion != "V2" || a.MMDSInterface != "1" || a.ProxyPort != 3128 || a.AdmissionPort != 3127 {
++		return errors.New("invalid static attachment")
++	}
++	if l.Boot <= 0 || l.Boot > 60000 || l.Bootstrap <= 0 || l.Bootstrap > 900000 || l.Active <= 0 || l.Active > 3600000 {
++		return errors.New("invalid attachment limits")
++	}
++	return nil
++}
++func (l *attachmentLease) network() firecracker.NetworkInterface {
++	return firecracker.NetworkInterface{AllowMMDS: true, StaticConfiguration: &firecracker.StaticNetworkConfiguration{
++		HostDevName: l.Data.Tap, MacAddress: l.Data.MAC, IPConfiguration: &firecracker.IPConfiguration{
++			IPAddr: net.IPNet{IP: net.ParseIP(l.Data.Guest).To4(), Mask: net.CIDRMask(30, 32)}, Gateway: net.ParseIP(l.Data.Host).To4(), IfName: "eth0",
++		},
++	}}
++}
++func (c *unixAttachmentClient) Started(ctx context.Context, l *attachmentLease) error {
++	req := newRequest("started")
++	req.Epoch = l.Epoch
++	req.Generation = l.Generation
++	r, err := c.call(ctx, req)
++	if err != nil {
++		return err
++	}
++	if r.Generation != l.Generation || r.State != "started" || r.Attachment != nil || r.Limits != nil || r.Binding != "" {
++		return errors.New("invalid started acknowledgement")
++	}
++	return nil
++}
++func (c *unixAttachmentClient) Revoke(ctx context.Context, l *attachmentLease, reason string) error {
++	switch reason {
++	case "start_failed", "exit", "delete", "lifetime", "drain", "manager_shutdown", "fixture_failure":
++	default:
++		return errors.New("invalid revoke reason")
++	}
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if l.revoked {
++		return nil
++	}
++	if l.revokeRequest == nil {
++		req := newRequest("revoke")
++		req.Epoch = l.Epoch
++		req.Generation = l.Generation
++		req.Reason = reason
++		l.revokeRequest = &req
++	}
++	r, err := c.call(ctx, *l.revokeRequest)
++	if err != nil {
++		return err
++	}
++	if r.Generation != l.Generation || (r.State != "terminal" && r.State != "reaped") || (r.Binding != "bound" && r.Binding != "unbound_saturation") || r.Attachment != nil || r.Limits != nil {
++		return errors.New("invalid revoke acknowledgement")
++	}
++	l.revoked = true
++	return nil
++}
++func (c *unixAttachmentClient) cleanup(l *attachmentLease, reason string) error {
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	return c.Revoke(ctx, l, reason)
++}
++
++// Use an independent context even when VMM/manager cancellation triggered cleanup.
++func revokeAttachment(controller attachmentController, l *attachmentLease, reason string) error {
++	if controller == nil || l == nil {
++		return errors.New("missing mandatory attachment")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	return controller.Revoke(ctx, l, reason)
++}
+diff --git a/server/attached_lifecycle.go b/server/attached_lifecycle.go
+new file mode 100644
+index 0000000..d5c492f
+--- /dev/null
++++ b/server/attached_lifecycle.go
+@@ -0,0 +1,77 @@
++package server
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	githubv63 "github.com/google/go-github/v63/github"
++)
++
++// Private injection seam: no config/API flag can disable real App/JIT registration.
++// Both providers enter the SAME devmapper, static-network, SDK and cleanup path.
++type runnerRegistrar interface {
++	Register(context.Context, string) (*githubv63.JITRunnerConfig, error)
++	Remove(string, int64)
++}
++type githubRegistrar struct{ pool *Pool }
++
++func (p *Pool) registrationProvider() runnerRegistrar {
++	if p.registrar != nil {
++		return p.registrar
++	}
++	return githubRegistrar{p}
++}
++func (r githubRegistrar) Register(ctx context.Context, name string) (*githubv63.JITRunnerConfig, error) {
++	p := r.pool
++	target, err := p.config.Runner.target()
++	if err != nil {
++		return nil, err
++	}
++	id := p.installationID.Load()
++	if id == 0 {
++		installation, err := target.installation(ctx, p.github.Client)
++		if err != nil {
++			return nil, err
++		}
++		id = installation.GetID()
++		p.installationID.Store(id)
++	}
++	return target.jit(ctx, p.github.Installation(id), &githubv63.GenerateJITConfigRequest{
++		Name: name, RunnerGroupID: p.config.Runner.GroupID, Labels: p.config.Runner.Labels,
++	})
++}
++func (r githubRegistrar) Remove(name string, id int64) { r.pool.deleteGitHubRunner(name, id) }
++
++// Called only after validated allocation and registration, never before guards.
++// A partially started VMM is stopped even if Start or started ACK fails.
++func startAttachedMachine(ctx context.Context, c attachmentController, l *attachmentLease, start func() error, stop func()) error {
++	if c == nil || l == nil {
++		return fmt.Errorf("mandatory attachment missing")
++	}
++	if err := start(); err != nil {
++		// Fence before potentially slow/failed process cleanup. The outer defer
++		// retries the SAME revoke request if this acknowledgement is lost.
++		cleanupErr := revokeAttachment(c, l, "start_failed")
++		stop()
++		if cleanupErr != nil {
++			return errors.Join(err, fmt.Errorf("attachment cleanup unconfirmed: %w", cleanupErr))
++		}
++		return err
++	}
++	if err := c.Started(ctx, l); err != nil {
++		cleanupErr := revokeAttachment(c, l, "start_failed")
++		stop()
++		if cleanupErr != nil {
++			return errors.Join(err, fmt.Errorf("attachment cleanup unconfirmed: %w", cleanupErr))
++		}
++		return err
++	}
++	return nil
++}
++func (p *Pool) revokeMachine(m *Machine, reason string) {
++	if err := revokeAttachment(p.attachments, m.attachment, reason); err != nil {
++		// Never report uncertain fencing as success; supervisor/controller owns retry
++		// and quarantine across process death. Continue stopping local VMM regardless.
++		p.logger.Error().Err(err).Str("generation", m.Generation).Msg("Attachment revoke unconfirmed; quarantine required")
++	}
++}
+diff --git a/server/machine_resources.go b/server/machine_resources.go
+new file mode 100644
+index 0000000..cb1e21c
+--- /dev/null
++++ b/server/machine_resources.go
+@@ -0,0 +1,45 @@
++package server
++
++import (
++	"context"
++	"fmt"
++	"os"
++
++	"github.com/containerd/containerd"
++	"github.com/containerd/containerd/leases"
++	"github.com/containerd/containerd/mount"
++	firecracker "github.com/firecracker-microvm/firecracker-go-sdk"
++)
++
++// Narrow resource boundaries only. Acquisition ordering, defers, registration,
++// config assembly, start and asynchronous cleanup remain in Pool.createMachine.
++// No public option/config can select these adapters.
++type machineResources struct {
++	directory   string
++	ensureImage func(context.Context) (containerd.Image, error)
++	lease       func(context.Context, string) (context.Context, func(context.Context) error, error)
++	snapshot    func(context.Context, containerd.Image, string) ([]mount.Mount, error)
++	openLog     func(string) (*os.File, error)
++	newMachine  func(context.Context, firecracker.Config, ...firecracker.Opt) (*firecracker.Machine, error)
++	start       func(context.Context, *firecracker.Machine) error
++	stop        func(*firecracker.Machine) error
++	wait        func(context.Context, *firecracker.Machine) error
++}
++
++func (p *Pool) machineResources() *machineResources {
++	if p.resources != nil {
++		return p.resources
++	}
++	return &machineResources{
++		ensureImage: func(ctx context.Context) (containerd.Image, error) {
++			return p.imageManager.ensureImage(ctx, p.config.Runner.Image, p.config.Runner.ImagePullPolicy)
++		},
++		lease: func(ctx context.Context, name string) (context.Context, func(context.Context) error, error) {
++			return p.containerd.WithLease(ctx, leases.WithID(fmt.Sprintf("fireactions/pools/%s/%s", p.config.Name, name)))
++		},
++		snapshot: p.createSnapshot, openLog: os.Create, newMachine: firecracker.NewMachine,
++		start: func(ctx context.Context, m *firecracker.Machine) error { return m.Start(ctx) },
++		stop:  func(m *firecracker.Machine) error { return m.StopVMM() },
++		wait:  func(ctx context.Context, m *firecracker.Machine) error { return m.Wait(ctx) },
++	}
++}
+diff --git a/server/attachment_test.go b/server/attachment_test.go
+new file mode 100644
+index 0000000..686945b
+--- /dev/null
++++ b/server/attachment_test.go
+@@ -0,0 +1,328 @@
++package server
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"errors"
++	"net"
++	"os"
++	"path/filepath"
++	"reflect"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	firecracker "github.com/firecracker-microvm/firecracker-go-sdk"
++	githubv63 "github.com/google/go-github/v63/github"
++)
++
++func allocationResponse(id, epoch string) attachmentResponse {
++	return attachmentResponse{V: 1, RequestID: id, OK: true, Epoch: epoch, Generation: strings.Repeat("b", 32),
++		Attachment: &attachmentData{Tap: "fa0123456789ab", Host: "10.231.0.1", Guest: "10.231.0.2", Prefix: 30, MAC: "02:00:00:00:00:02", IfName: "eth0", MMDS: "169.254.169.254", MMDSVersion: "V2", MMDSInterface: "1", ProxyPort: 3128, AdmissionPort: 3127},
++		Limits:     &attachmentLimits{Boot: 60000, Bootstrap: 900000, Active: 3600000}}
++}
++
++// Real Unix sockets, real SO_PEERCRED, no network/GitHub/KVM. Only path ancestry
++// is separately injected because ordinary test tmpdirs have writable /tmp ancestry.
++func syntheticController(t *testing.T, handler func(attachmentRequest) []byte) *unixAttachmentClient {
++	t.Helper()
++	if os.Geteuid() != 0 {
++		t.Skip("root peer protocol test requires root; parser/static tests remain unprivileged")
++	}
++	path := filepath.Join(t.TempDir(), "control.sock")
++	listener, err := net.Listen("unix", path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = os.Chmod(path, 0600); err != nil {
++		t.Fatal(err)
++	}
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			_ = conn.SetDeadline(time.Now().Add(time.Second))
++			frame, err := bufio.NewReader(conn).ReadBytes('\n')
++			if err == nil {
++				var req attachmentRequest
++				if json.Unmarshal(frame, &req) == nil {
++					reply := handler(req)
++					if reply != nil {
++						_, _ = conn.Write(reply)
++					}
++				}
++			}
++			conn.Close()
++		}
++	}()
++	t.Cleanup(func() { listener.Close(); wg.Wait() })
++	c := newAttachmentClient()
++	c.path = path
++	c.verifyPath = func(string) error { return nil }
++	return c
++}
++func reply(r attachmentResponse) []byte { b, _ := json.Marshal(r); return append(b, '\n') }
++
++func TestAttachmentUnixLostACKStaticAndSaturation(t *testing.T) {
++	epoch := strings.Repeat("a", 32)
++	var mu sync.Mutex
++	var requests []attachmentRequest
++	allocateAttempts, revokeAttempts := 0, 0
++	c := syntheticController(t, func(req attachmentRequest) []byte {
++		mu.Lock()
++		defer mu.Unlock()
++		requests = append(requests, req)
++		switch req.Op {
++		case "hello":
++			return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch})
++		case "allocate":
++			allocateAttempts++
++			if allocateAttempts == 1 {
++				return nil
++			} // response loss after allocation
++			return reply(allocationResponse(req.RequestID, epoch))
++		case "started":
++			return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch, Generation: req.Generation, State: "started"})
++		case "revoke":
++			revokeAttempts++
++			if revokeAttempts == 1 {
++				return nil
++			}
++			return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch, Generation: req.Generation, State: "terminal", Binding: "unbound_saturation"})
++		}
++		return nil
++	})
++	lease, err := c.Allocate(context.Background(), "development", "fixture-1")
++	if err != nil {
++		t.Fatal(err)
++	}
++	network := lease.network()
++	if network.CNIConfiguration != nil || !network.AllowMMDS || network.StaticConfiguration.HostDevName != "fa0123456789ab" || len(network.StaticConfiguration.IPConfiguration.Nameservers) != 0 {
++		t.Fatalf("unsafe static config: %+v", network)
++	}
++	if err = c.Started(context.Background(), lease); err != nil {
++		t.Fatal(err)
++	}
++	if err = c.Revoke(context.Background(), lease, "delete"); err != nil {
++		t.Fatal(err)
++	}
++	if err = c.Revoke(context.Background(), lease, "exit"); err != nil {
++		t.Fatal(err)
++	}
++	mu.Lock()
++	defer mu.Unlock()
++	if requests[1] != requests[2] || requests[4] != requests[5] {
++		t.Fatal("retry changed request identity/body")
++	}
++	if allocateAttempts != 2 || revokeAttempts != 2 {
++		t.Fatal("missing retries/idempotency")
++	}
++}
++
++func TestAttachmentMalformedAndPartialStatic(t *testing.T) {
++	valid := allocationResponse(strings.Repeat("1", 32), strings.Repeat("a", 32))
++	for _, mutate := range []func(*attachmentResponse){
++		func(r *attachmentResponse) { r.Attachment.Tap = "eth0" },
++		func(r *attachmentResponse) { r.Attachment.Guest = "10.231.0.1" },
++		func(r *attachmentResponse) { r.Attachment.Host = "8.8.8.1"; r.Attachment.Guest = "8.8.8.2" },
++		func(r *attachmentResponse) { r.Attachment.Guest = "10.232.0.2" },
++		func(r *attachmentResponse) { r.Attachment.MAC = "00:00:00:00:00:02" },
++		func(r *attachmentResponse) { r.Attachment.MMDSVersion = "V1" },
++		func(r *attachmentResponse) { r.Attachment.MMDSInterface = "eth0" },
++		func(r *attachmentResponse) { r.Attachment.Prefix = 24 },
++		func(r *attachmentResponse) { r.Attachment.ProxyPort = 443 },
++		func(r *attachmentResponse) { r.Limits.Boot = 60001 },
++		func(r *attachmentResponse) { r.Limits.Active = 0 },
++		func(r *attachmentResponse) { r.Generation = "guest-chosen" },
++	} {
++		b, _ := json.Marshal(valid)
++		var r attachmentResponse
++		_ = json.Unmarshal(b, &r)
++		mutate(&r)
++		if validateAttachment(r) == nil {
++			t.Fatalf("accepted invalid allocation: %+v", r)
++		}
++	}
++	for _, raw := range []string{`{"v":1,"v":1}`, `{"v":1,"command":"sh"}`, `[]`, `{"v":1} {}`, `{"v":{"x":{"y":{"z":{"a":1}}}}}`, strings.Repeat("x", 4096)} {
++		var r attachmentResponse
++		if strictFrame([]byte(raw), &r) == nil {
++			t.Fatalf("accepted malformed frame %s", raw[:min(len(raw), 50)])
++		}
++	}
++	if validateAttachment(valid) != nil {
++		t.Fatal("valid allocation rejected")
++	}
++}
++
++func TestAttachmentRejectEpochDuplicateBoundsAndUncertainRevoke(t *testing.T) {
++	epoch := strings.Repeat("a", 32)
++	mode := "normal"
++	c := syntheticController(t, func(req attachmentRequest) []byte {
++		if req.Op == "hello" {
++			return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch})
++		}
++		if req.Op == "revoke" {
++			return nil
++		}
++		r := allocationResponse(req.RequestID, epoch)
++		switch mode {
++		case "epoch":
++			r.Epoch = strings.Repeat("c", 32)
++		case "oversize":
++			return []byte(strings.Repeat(" ", 4096) + "\n")
++		case "trailing":
++			return append(reply(r), []byte("{}\n")...)
++		case "missing":
++			b := reply(r)
++			return []byte(strings.Replace(string(b), `"prefix":30,`, "", 1))
++		case "extra":
++			b := reply(r)
++			return []byte(strings.Replace(string(b), `"ok":true`, `"ok":true,"state":""`, 1))
++		}
++		return reply(r)
++	})
++	lease, err := c.Allocate(context.Background(), "development", "fixture")
++	if err != nil {
++		t.Fatal(err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	if err = revokeAttachment(c, lease, "delete"); err == nil {
++		t.Fatal("lost revoke ACK invented success")
++	}
++	if lease.revoked {
++		t.Fatal("uncertain lease marked revoked")
++	}
++	// A canceled VMM context must not prevent the independent cleanup request.
++	_ = ctx
++	for _, m := range []string{"normal", "epoch", "oversize", "trailing", "missing", "extra"} {
++		mode = m
++		if _, err = c.Allocate(context.Background(), "development", "fixture"); err == nil {
++			t.Fatalf("accepted duplicate/invalid %s", m)
++		}
++	}
++}
++
++func TestAttachmentProductionAncestryFailClosed(t *testing.T) {
++	// /tmp is intentionally writable, and a regular file must never be accepted.
++	file := filepath.Join(t.TempDir(), "socket")
++	if err := os.WriteFile(file, []byte("not a socket"), 0600); err != nil {
++		t.Fatal(err)
++	}
++	if protectedSocket(file) == nil {
++		t.Fatal("accepted untrusted file/ancestry")
++	}
++	link := file + "-link"
++	if err := os.Symlink(file, link); err != nil {
++		t.Fatal(err)
++	}
++	if protectedSocket(link) == nil {
++		t.Fatal("accepted symlink")
++	}
++	c := newAttachmentClient()
++	c.path = file
++	if _, err := c.Allocate(context.Background(), "development", "fixture"); err == nil {
++		t.Fatal("silently bypassed mandatory controller")
++	}
++	for i := 0; i < 8; i++ {
++		c.slots <- struct{}{}
++	}
++	before := time.Now()
++	if _, err := c.call(context.Background(), newRequest("hello")); err == nil {
++		t.Fatal("accepted overload")
++	}
++	if time.Since(before) > 100*time.Millisecond {
++		t.Fatal("overload blocked")
++	}
++}
++
++type lifecycleController struct {
++	events     *[]string
++	startedErr error
++	canceled   bool
++}
++
++func (c *lifecycleController) Allocate(context.Context, string, string) (*attachmentLease, error) {
++	*c.events = append(*c.events, "allocate")
++	return &attachmentLease{}, nil
++}
++func (c *lifecycleController) Started(context.Context, *attachmentLease) error {
++	*c.events = append(*c.events, "started")
++	return c.startedErr
++}
++func (c *lifecycleController) Revoke(ctx context.Context, _ *attachmentLease, _ string) error {
++	c.canceled = ctx.Err() != nil
++	*c.events = append(*c.events, "revoke")
++	return nil
++}
++
++func TestAttachedLifecyclePartialStartAndLateCleanup(t *testing.T) {
++	for _, failure := range []string{"none", "start", "started"} {
++		t.Run(failure, func(t *testing.T) {
++			var events []string
++			c := &lifecycleController{events: &events}
++			lease, _ := c.Allocate(context.Background(), "development", "fixture")
++			if failure == "started" {
++				c.startedErr = errors.New("late terminal ACK")
++			}
++			ctx, cancel := context.WithCancel(context.Background())
++			err := startAttachedMachine(ctx, c, lease, func() error {
++				events = append(events, "SDKStart")
++				if failure == "start" {
++					return errors.New("partial start")
++				}
++				return nil
++			}, func() { events = append(events, "stop"); cancel() })
++			cancel()
++			if err == nil && failure != "none" {
++				t.Fatal("expected failure")
++			}
++			if err = revokeAttachment(c, lease, "start_failed"); err != nil {
++				t.Fatal(err)
++			}
++			expected := []string{"allocate", "SDKStart", "started", "revoke"}
++			if failure == "start" {
++				expected = []string{"allocate", "SDKStart", "revoke", "stop", "revoke"}
++			}
++			if failure == "started" {
++				expected = []string{"allocate", "SDKStart", "started", "revoke", "stop", "revoke"}
++			}
++			if !reflect.DeepEqual(events, expected) || c.canceled {
++				t.Fatalf("wrong ordering/cleanup context: %v", events)
++			}
++		})
++	}
++}
++
++// Compile-time seam compatibility; actual devmapper integration requires T10.
++type fixtureRegistrar struct{ removed int }
++
++func (*fixtureRegistrar) Register(context.Context, string) (*githubv63.JITRunnerConfig, error) {
++	return &githubv63.JITRunnerConfig{}, nil
++}
++func (r *fixtureRegistrar) Remove(string, int64) { r.removed++ }
++func TestRegistrationProviderIsPrivateInjectionOnly(t *testing.T) {
++	fixture := &fixtureRegistrar{}
++	p := &Pool{registrar: fixture}
++	if p.registrationProvider() != fixture {
++		t.Fatal("test seam ignored")
++	}
++	p.registrar = nil
++	if _, ok := p.registrationProvider().(githubRegistrar); !ok {
++		t.Fatal("production did not require real GitHub")
++	}
++	// Static SDK representation must retain MMDS and kernel-IP propagation inputs.
++	r := allocationResponse("", "")
++	l := &attachmentLease{Data: *r.Attachment}
++	cfg := firecracker.Config{NetworkInterfaces: []firecracker.NetworkInterface{l.network()}}
++	if cfg.NetworkInterfaces[0].StaticConfiguration.IPConfiguration.IPAddr.String() != "10.231.0.2/30" {
++		t.Fatal("lost static kernel IP")
++	}
++}
+diff --git a/server/attachment_auth_test.go b/server/attachment_auth_test.go
+new file mode 100644
+index 0000000..2535239
+--- /dev/null
++++ b/server/attachment_auth_test.go
+@@ -0,0 +1,77 @@
++package server
++
++import (
++	"context"
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestAttachmentRejectsNonRootPeer(t *testing.T) {
++	if os.Geteuid() == 0 {
++		t.Skip("run unprivileged to exercise actual non-root SO_PEERCRED")
++	}
++	path := filepath.Join(t.TempDir(), "control.sock")
++	listener, err := net.Listen("unix", path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for i := 0; i < 2; i++ {
++			conn, e := listener.Accept()
++			if e != nil {
++				return
++			}
++			conn.Close()
++		}
++	}()
++	c := newAttachmentClient()
++	c.path = path
++	c.verifyPath = func(string) error { return nil }
++	if _, err = c.Allocate(context.Background(), "development", "fixture"); err == nil || !strings.Contains(err.Error(), "not root") {
++		t.Fatalf("non-root peer accepted/wrong failure: %v", err)
++	}
++	listener.Close()
++	<-done
++}
++
++func TestAttachmentReceiveTimer(t *testing.T) {
++	if os.Geteuid() != 0 {
++		t.Skip("requires authenticated root synthetic server")
++	}
++	path := filepath.Join(t.TempDir(), "control.sock")
++	listener, err := net.Listen("unix", path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		conn, e := listener.Accept()
++		if e != nil {
++			return
++		}
++		defer conn.Close()
++		<-time.After(300 * time.Millisecond)
++	}()
++	c := newAttachmentClient()
++	c.path = path
++	c.verifyPath = func(string) error { return nil }
++	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
++	defer cancel()
++	before := time.Now()
++	if _, err = c.Allocate(ctx, "development", "fixture"); err == nil {
++		t.Fatal("missing reply accepted")
++	}
++	if time.Since(before) > time.Second {
++		t.Fatal("receive ignored operation deadline")
++	}
++	<-done
++}
+diff --git a/server/attachment_regression_test.go b/server/attachment_regression_test.go
+new file mode 100644
+index 0000000..abc197a
+--- /dev/null
++++ b/server/attachment_regression_test.go
+@@ -0,0 +1,263 @@
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"net"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func TestMalformedAllocationFencesOnlyUnambiguousAuthenticatedIdentity(t *testing.T) {
++	for _, mode := range []string{"missing", "extra", "null", "tap_alias", "limit_alias", "top_alias", "wrong_epoch", "wrong_request", "lost", "ambiguous", "unconfirmed", "known_then_lost", "known_then_error", "static_unconfirmed", "duplicate_unconfirmed"} {
++		t.Run(mode, func(t *testing.T) {
++			epoch := strings.Repeat("a", 32)
++			var countsMu sync.Mutex
++			allocs, revokes := 0, 0
++			c := syntheticController(t, func(req attachmentRequest) []byte {
++				countsMu.Lock()
++				defer countsMu.Unlock()
++				if req.Op == "hello" {
++					return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch})
++				}
++				if req.Op == "revoke" {
++					revokes++
++					if req.Generation != strings.Repeat("b", 32) || req.Epoch != epoch {
++						t.Error("fabricated cleanup identity")
++					}
++					if mode == "unconfirmed" || mode == "static_unconfirmed" || mode == "duplicate_unconfirmed" {
++						return nil
++					}
++					return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch, Generation: req.Generation, State: "terminal", Binding: "bound"})
++				}
++				allocs++
++				if mode == "known_then_error" && allocs == 2 {
++					return reply(attachmentResponse{V: 1, RequestID: req.RequestID, Epoch: epoch, OK: false, Error: "UNAVAILABLE"})
++				}
++				r := allocationResponse(req.RequestID, epoch)
++				if mode == "lost" || (mode == "known_then_lost" && allocs == 2) {
++					return nil
++				}
++				if mode == "wrong_epoch" {
++					r.Epoch = strings.Repeat("c", 32)
++				}
++				if mode == "wrong_request" {
++					r.RequestID = strings.Repeat("0", 32)
++				}
++				if mode == "ambiguous" && allocs == 2 {
++					r.Generation = strings.Repeat("c", 32)
++				}
++				b := string(reply(r))
++				switch mode {
++				case "missing", "ambiguous", "unconfirmed", "wrong_epoch", "wrong_request", "known_then_lost", "known_then_error":
++					b = strings.Replace(b, `"prefix":30,`, "", 1)
++				case "static_unconfirmed":
++					b = strings.Replace(b, `"tap":"fa0123456789ab"`, `"tap":"eth0"`, 1)
++				case "extra":
++					b = strings.Replace(b, `"ok":true`, `"ok":true,"state":""`, 1)
++				case "null":
++					b = strings.Replace(b, `"prefix":30`, `"prefix":null`, 1)
++				case "tap_alias":
++					b = strings.Replace(b, `"tap":`, `"TAP":`, 1)
++				case "limit_alias":
++					b = strings.Replace(b, `"boot_remaining_ms":`, `"BOOT_REMAINING_MS":`, 1)
++				case "top_alias":
++					b = strings.Replace(b, `"host_epoch":`, `"HOST_EPOCH":`, 1)
++				}
++				return []byte(b)
++			})
++			if mode == "duplicate_unconfirmed" {
++				c.identities[epoch+"/"+strings.Repeat("b", 32)] = true
++			}
++			_, err := c.Allocate(context.Background(), "development", "fixture")
++			if err == nil {
++				t.Fatal("malformed allocation accepted")
++			}
++			countsMu.Lock()
++			defer countsMu.Unlock()
++			shouldRevoke := mode != "wrong_epoch" && mode != "wrong_request" && mode != "lost" && mode != "ambiguous" && mode != "top_alias"
++			if (revokes > 0) != shouldRevoke {
++				t.Fatalf("revoke count %d for %s: %v", revokes, mode, err)
++			}
++			if (mode == "unconfirmed" || mode == "static_unconfirmed" || mode == "duplicate_unconfirmed") && !strings.Contains(err.Error(), "cleanup unconfirmed") {
++				t.Fatalf("lost cleanup error: %v", err)
++			}
++			wantAttempts := 2
++			if mode == "static_unconfirmed" || mode == "duplicate_unconfirmed" {
++				wantAttempts = 1
++			}
++			if allocs != wantAttempts {
++				t.Fatalf("expected same-ID malformed retry, got %d", allocs)
++			}
++		})
++	}
++}
++
++func TestExactResponseKeysEveryLevel(t *testing.T) {
++	epoch := strings.Repeat("a", 32)
++	base := allocationResponse("", epoch)
++	raw := reply(base)
++	var fields map[string]json.RawMessage
++	_ = json.Unmarshal(raw, &fields)
++	for _, level := range []string{"top", "attachment", "limits"} {
++		var keys map[string]json.RawMessage
++		if level == "top" {
++			keys = fields
++		} else {
++			_ = json.Unmarshal(fields[level], &keys)
++		}
++		for key := range keys {
++			for _, mutation := range []string{"case", "omit", "alias_extra"} {
++				t.Run(level+"/"+key+"/"+mutation, func(t *testing.T) {
++					c := syntheticController(t, func(req attachmentRequest) []byte {
++						if req.Op == "hello" {
++							return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch})
++						}
++						if req.Op == "revoke" {
++							return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch, Generation: req.Generation, State: "terminal", Binding: "bound"})
++						}
++						var obj map[string]json.RawMessage
++						_ = json.Unmarshal(reply(allocationResponse(req.RequestID, epoch)), &obj)
++						target := obj
++						if level != "top" {
++							_ = json.Unmarshal(obj[level], &target)
++						}
++						value := target[key]
++						if mutation != "alias_extra" {
++							delete(target, key)
++						}
++						if mutation != "omit" {
++							target[strings.ToUpper(key)] = value
++						}
++						if level != "top" {
++							obj[level], _ = json.Marshal(target)
++						}
++						b, _ := json.Marshal(obj)
++						return append(b, '\n')
++					})
++					if _, err := c.Allocate(context.Background(), "development", "fixture"); err == nil {
++						t.Fatal("accepted nonexact schema")
++					}
++				})
++			}
++		}
++	}
++}
++
++func TestManagerWideAtomicIdentitiesAcrossPools(t *testing.T) {
++	for _, duplicate := range []string{"generation", "tap", "subnet", "mac", "distinct"} {
++		t.Run(duplicate, func(t *testing.T) {
++			epoch := strings.Repeat("a", 32)
++			c := syntheticController(t, func(req attachmentRequest) []byte {
++				if req.Op == "hello" {
++					return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch})
++				}
++				if req.Op == "revoke" {
++					return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: epoch, Generation: req.Generation, State: "terminal", Binding: "bound"})
++				}
++				r := allocationResponse(req.RequestID, epoch)
++				if req.Pool == "assistant" {
++					r.Generation = strings.Repeat("c", 32)
++					r.Attachment.Tap = "fa1123456789ab"
++					r.Attachment.Host = "10.231.0.5"
++					r.Attachment.Guest = "10.231.0.6"
++					r.Attachment.MAC = "02:00:00:00:00:06"
++					switch duplicate {
++					case "generation":
++						r.Generation = strings.Repeat("b", 32)
++					case "tap":
++						r.Attachment.Tap = "fa0123456789ab"
++					case "subnet":
++						r.Attachment.Host = "10.231.0.1"
++						r.Attachment.Guest = "10.231.0.2"
++					case "mac":
++						r.Attachment.MAC = "02:00:00:00:00:02"
++					}
++				}
++				return reply(r)
++			})
++			// Each pool uses the same manager-owned object, as production construction now requires.
++			pools := []*Pool{{attachments: c}, {attachments: c}}
++			var wg sync.WaitGroup
++			var accepted atomic.Int32
++			for i, name := range []string{"development", "assistant"} {
++				wg.Add(1)
++				go func(p *Pool, name string) {
++					defer wg.Done()
++					if _, err := p.attachments.Allocate(context.Background(), name, "fixture"); err == nil {
++						accepted.Add(1)
++					}
++				}(pools[i], name)
++			}
++			wg.Wait()
++			want := int32(1)
++			if duplicate == "distinct" {
++				want = 2
++			}
++			if accepted.Load() != want {
++				t.Fatalf("atomic cross-pool reservation accepted %d want %d", accepted.Load(), want)
++			}
++			// Recreation cannot reset identity history.
++			recreated := &Pool{attachments: c}
++			if _, err := recreated.attachments.Allocate(context.Background(), "development", "recreated"); err == nil {
++				t.Fatal("recreated pool forgot identity")
++			}
++		})
++	}
++}
++
++func TestManagerAggregateEightInflight(t *testing.T) {
++	// Hold eight REAL authenticated exchanges concurrently. A ninth from another
++	// pool must fail immediately rather than multiply the semaphore by pool count.
++	c := syntheticController(t, func(req attachmentRequest) []byte {
++		return reply(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: strings.Repeat("a", 32)})
++	})
++	path := filepath.Join(t.TempDir(), "blocked.sock")
++	listener, err := net.Listen("unix", path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	c.path = path
++	release := make(chan struct{})
++	arrived := make(chan struct{}, 8)
++	var serverWG sync.WaitGroup
++	go func() {
++		for i := 0; i < 8; i++ {
++			conn, e := listener.Accept()
++			if e != nil {
++				return
++			}
++			serverWG.Add(1)
++			go func(conn net.Conn) { defer serverWG.Done(); defer conn.Close(); arrived <- struct{}{}; <-release }(conn)
++		}
++	}()
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); _, _ = c.call(context.Background(), newRequest("hello")) }()
++	}
++	for i := 0; i < 8; i++ {
++		select {
++		case <-arrived:
++		case <-time.After(time.Second):
++			t.Fatal("did not fill aggregate slots")
++		}
++	}
++	before := time.Now()
++	_, err = c.call(context.Background(), newRequest("hello"))
++	if err == nil || !strings.Contains(err.Error(), "busy") || time.Since(before) > 100*time.Millisecond {
++		t.Fatalf("ninth request not bounded: %v", err)
++	}
++	close(release)
++	listener.Close()
++	wg.Wait()
++	serverWG.Wait()
++	if len(c.slots) != 0 {
++		t.Fatal("aggregate request slots leaked")
++	}
++}
+diff --git a/server/orchestration_test.go b/server/orchestration_test.go
+new file mode 100644
+index 0000000..be4dd15
+--- /dev/null
++++ b/server/orchestration_test.go
+@@ -0,0 +1,307 @@
++package server
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/containerd/containerd"
++	"github.com/containerd/containerd/mount"
++	firecracker "github.com/firecracker-microvm/firecracker-go-sdk"
++	gh "github.com/google/go-github/v63/github"
++	"github.com/rs/zerolog"
++)
++
++type flowRecorder struct {
++	mu     sync.Mutex
++	events []string
++}
++
++func (r *flowRecorder) add(e string) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	r.events = append(r.events, e)
++}
++func (r *flowRecorder) count(e string) int {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	n := 0
++	for _, v := range r.events {
++		if v == e {
++			n++
++		}
++	}
++	return n
++}
++func (r *flowRecorder) before(a, b string) bool {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	x, y := -1, -1
++	for i, v := range r.events {
++		if v == a && x < 0 {
++			x = i
++		}
++		if v == b && y < 0 {
++			y = i
++		}
++	}
++	return x >= 0 && y > x
++}
++
++type flowRegistrar struct {
++	r    *flowRecorder
++	fail bool
++}
++
++func (f flowRegistrar) Register(_ context.Context, name string) (*gh.JITRunnerConfig, error) {
++	f.r.add("register")
++	if f.fail {
++		return nil, errors.New("registration failure")
++	}
++	id := int64(7)
++	jit := "synthetic"
++	return &gh.JITRunnerConfig{Runner: &gh.Runner{ID: &id, Name: &name}, EncodedJITConfig: &jit}, nil
++}
++func (f flowRegistrar) Remove(string, int64) { f.r.add("remove_registration") }
++
++type flowController struct {
++	r     *flowRecorder
++	fail  string
++	lease *attachmentLease
++	done  bool
++	mu    sync.Mutex
++}
++
++func (f *flowController) Allocate(context.Context, string, string) (*attachmentLease, error) {
++	f.r.add("allocate")
++	if f.fail == "allocate" {
++		return nil, errors.New("invalid allocation")
++	}
++	return f.lease, nil
++}
++func (f *flowController) Started(context.Context, *attachmentLease) error {
++	f.r.add("started")
++	if f.fail == "started" {
++		return errors.New("lost started ACK")
++	}
++	return nil
++}
++func (f *flowController) Revoke(ctx context.Context, _ *attachmentLease, reason string) error {
++	if ctx.Err() != nil {
++		return errors.New("canceled cleanup")
++	}
++	if _, ok := ctx.Deadline(); !ok {
++		return errors.New("unbounded cleanup")
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	f.r.add("revoke_attempt")
++	if f.fail == "revoke" || f.fail == "start_revoke" {
++		return errors.New("lost revoke ACK")
++	}
++	if !f.done {
++		f.done = true
++		f.r.add("revoke:" + reason)
++	}
++	return nil
++}
++
++// THIS is the production createMachine function, including its actual defers,
++// SDK config construction and exit goroutine. Only external resource boundaries
++// are injected; there is no second implementation of the orchestration.
++func TestCreateMachineSharedProductionOrchestration(t *testing.T) {
++	for _, stage := range []string{"image", "lease", "snapshot", "file", "allocate", "invalid_response", "newmachine", "register", "start", "started", "exit", "delete", "lifetime", "manager_shutdown", "revoke", "start_revoke"} {
++		t.Run(stage, func(t *testing.T) {
++			r := &flowRecorder{}
++			reply := allocationResponse("", strings.Repeat("a", 32))
++			lease := &attachmentLease{Epoch: reply.Epoch, Generation: reply.Generation, Data: *reply.Attachment}
++			ctrl := &flowController{r: r, fail: stage, lease: lease}
++			var controller attachmentController = ctrl
++			if stage == "invalid_response" {
++				controller = syntheticController(t, func(req attachmentRequest) []byte {
++					if req.Op == "hello" {
++						return replyBytes(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: reply.Epoch})
++					}
++					if req.Op == "revoke" {
++						r.add("invalid_revoke")
++						return replyBytes(attachmentResponse{V: 1, RequestID: req.RequestID, OK: true, Epoch: reply.Epoch, Generation: req.Generation, State: "terminal", Binding: "bound"})
++					}
++					bad := allocationResponse(req.RequestID, reply.Epoch)
++					bad.Attachment.Tap = "eth0"
++					return replyBytes(bad)
++				})
++			}
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			var logs bytes.Buffer
++			logger := zerolog.New(zerolog.SyncWriter(&logs))
++			shutdown := true
++			p := &Pool{config: &PoolConfig{Name: "development", Runner: &RunnerConfig{Name: "fixture"}, ShutdownOnExit: &shutdown, Firecracker: &FirecrackerConfig{Metadata: map[string]interface{}{}}},
++				attachments: controller, registrar: flowRegistrar{r: r, fail: stage == "register"}, logger: &logger, ctx: ctx, cancel: cancel, machinesMu: &sync.Mutex{}, machines: map[string]*Machine{}, nextCID: &atomic.Uint32{}}
++			if stage == "lifetime" {
++				p.config.MaxLifetime = time.Millisecond
++			}
++			exited := make(chan struct{})
++			var exitOnce sync.Once
++			exit := func() { exitOnce.Do(func() { close(exited) }) }
++			var opened *os.File
++			resources := &machineResources{directory: t.TempDir(),
++				ensureImage: func(context.Context) (containerd.Image, error) {
++					r.add("image")
++					if stage == "image" {
++						return nil, errors.New(stage)
++					}
++					return nil, nil
++				},
++				lease: func(c context.Context, _ string) (context.Context, func(context.Context) error, error) {
++					r.add("lease")
++					if stage == "lease" {
++						return c, nil, errors.New(stage)
++					}
++					return c, func(clean context.Context) error {
++						if clean.Err() != nil {
++							t.Error("canceled lease cleanup")
++						}
++						r.add("release_lease")
++						return nil
++					}, nil
++				},
++				snapshot: func(context.Context, containerd.Image, string) ([]mount.Mount, error) {
++					r.add("snapshot")
++					if stage == "snapshot" {
++						return nil, errors.New(stage)
++					}
++					return []mount.Mount{{Source: "/synthetic/devmapper"}}, nil
++				},
++				openLog: func(path string) (*os.File, error) {
++					r.add("file")
++					if stage == "file" {
++						return nil, errors.New(stage)
++					}
++					var e error
++					opened, e = os.Create(path)
++					return opened, e
++				},
++				newMachine: func(_ context.Context, cfg firecracker.Config, _ ...firecracker.Opt) (*firecracker.Machine, error) {
++					r.add("newmachine")
++					n := cfg.NetworkInterfaces[0]
++					if n.CNIConfiguration != nil || !n.AllowMMDS || cfg.MmdsVersion != firecracker.MMDSv2 || cfg.MmdsAddress.String() != "169.254.169.254" || n.StaticConfiguration.HostDevName != lease.Data.Tap || n.StaticConfiguration.IPConfiguration.IPAddr.String() != "10.231.0.2/30" {
++						t.Error("unsafe production SDK config")
++					}
++					for _, suffix := range []string{".sock", ".vsock", ".firecracker.log"} {
++						_ = os.WriteFile(filepath.Join(p.GetDir(), cfg.VMID+suffix), []byte("fixture"), 0600)
++					}
++					if stage == "newmachine" {
++						return nil, errors.New(stage)
++					}
++					return &firecracker.Machine{Cfg: cfg}, nil
++				},
++				start: func(context.Context, *firecracker.Machine) error {
++					r.add("start")
++					if !r.before("allocate", "start") || !r.before("register", "start") {
++						t.Error("Start preceded allocation/registration")
++					}
++					if stage == "start" || stage == "start_revoke" {
++						return errors.New("partially started")
++					}
++					return nil
++				},
++				stop: func(*firecracker.Machine) error { r.add("stop"); exit(); return nil },
++				wait: func(context.Context, *firecracker.Machine) error { <-exited; return nil },
++			}
++			p.resources = resources
++			err := p.createMachine(ctx)
++			success := stage == "exit" || stage == "delete" || stage == "lifetime" || stage == "manager_shutdown" || stage == "revoke"
++			if success && err != nil {
++				t.Fatal(err)
++			}
++			if !success && err == nil {
++				t.Fatal("expected failure")
++			}
++			if success {
++				switch stage {
++				case "exit", "revoke":
++					exit()
++				case "delete":
++					if err = p.deleteMachine(ctx); err != nil {
++						t.Fatal(err)
++					}
++				case "manager_shutdown":
++					p.stopCh = make(chan struct{}, 1)
++					p.doneCh = make(chan struct{})
++					close(p.doneCh) // no scaling Run loop in secret-free harness
++					p.Stop()        // actual production manager shutdown, not a fake sequence
++				}
++				done := make(chan struct{})
++				go func() { p.cleanupWg.Wait(); close(done) }()
++				select {
++				case <-done:
++				case <-time.After(time.Second):
++					t.Fatal("production cleanup blocked")
++				}
++			}
++			leaseAcquired := stage != "image" && stage != "lease"
++			if r.count("release_lease") != boolInt(leaseAcquired) {
++				t.Fatalf("lease cleanup %v", r.events)
++			}
++			registered := success || stage == "start" || stage == "started" || stage == "start_revoke"
++			if r.count("remove_registration") != boolInt(registered) {
++				t.Fatalf("registration cleanup %v", r.events)
++			}
++			allocated := registered || stage == "newmachine" || stage == "register"
++			if allocated && r.count("revoke_attempt") == 0 {
++				t.Fatal("allocation not revoked")
++			}
++			if stage == "invalid_response" && r.count("invalid_revoke") == 0 {
++				t.Fatal("malformed allocation was not fenced in production path")
++			}
++			if !allocated && r.count("start") != 0 {
++				t.Fatal("Start without validated allocation")
++			}
++			if opened != nil {
++				if _, e := opened.Write([]byte("must be closed")); e == nil {
++					t.Fatal("log file leaked")
++				}
++			}
++			files, e := os.ReadDir(p.GetDir())
++			if e != nil || len(files) != 0 {
++				t.Fatalf("file cleanup leaked %v: %v", files, e)
++			}
++			if stage == "start_revoke" && (err == nil || !strings.Contains(err.Error(), "cleanup unconfirmed")) {
++				t.Fatalf("lost cleanup error: %v", err)
++			}
++			if stage == "revoke" && !strings.Contains(logs.String(), "revoke unconfirmed") {
++				t.Fatal("async cleanup uncertainty not reported")
++			}
++			if stage == "start" || stage == "started" || stage == "start_revoke" {
++				if !r.before("revoke_attempt", "stop") {
++					t.Fatal("partial start not fenced before stop")
++				}
++			}
++			if success && stage != "revoke" {
++				reason := stage
++				if reason == "manager_shutdown" {
++					reason = "manager_shutdown"
++				}
++				if r.count("revoke:"+reason) != 1 {
++					t.Fatalf("wrong terminal reason: %v", r.events)
++				}
++			}
++		})
++	}
++}
++func replyBytes(r attachmentResponse) []byte { b, _ := json.Marshal(r); return append(b, '\n') }
++func boolInt(b bool) int {
++	if b {
++		return 1
++	}
++	return 0
++}

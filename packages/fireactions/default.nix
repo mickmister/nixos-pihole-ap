@@ -2,7 +2,7 @@
 
 buildGo126Module rec {
   pname = "fireactions";
-  version = "2.2.2-repository.1";
+  version = "2.2.2-repository.1-lifecycle.2";
   src = fetchFromGitHub {
     owner = "hostinger";
     repo = "fireactions";
@@ -11,6 +11,8 @@ buildGo126Module rec {
   };
   patches = [
     ./repository-registration.patch
+    # Maintained source delta over c311f1e; no unpublished fork fetch required.
+    ./lifecycle.patch
     # Upstream negative test otherwise waits on real link-local MMDS indefinitely.
     # Test-only timeout; no production changes and no excluded tests.
     ./bounded-mmds-test.patch
@@ -20,7 +22,7 @@ buildGo126Module rec {
   ldflags = [
     "-s" "-w"
     "-X github.com/hostinger/fireactions.Version=${version}"
-    "-X github.com/hostinger/fireactions.Commit=c311f1e4ebf9d5d3a3221a4d1e7c61129b22ee73"
+    "-X github.com/hostinger/fireactions.Commit=c311f1e+lifecycle-${builtins.substring 0 12 (builtins.hashFile "sha256" ./lifecycle.patch)}"
     "-X github.com/hostinger/fireactions.Date=1970-01-01T00:00:01Z"
   ];
   # Run every upstream package's tests, not only cmd/fireactions.
@@ -30,7 +32,7 @@ buildGo126Module rec {
     runHook postCheck
   '';
   meta = {
-    description = "Firecracker-backed GitHub Actions runners, with reviewed repository registration";
+    description = "Firecracker-backed runners with repository registration and mandatory trusted attachment adapter";
     homepage = "https://github.com/hostinger/fireactions";
     license = lib.licenses.asl20;
     platforms = [ "x86_64-linux" ];
