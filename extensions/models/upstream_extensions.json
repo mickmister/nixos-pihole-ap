@@ -1,0 +1,64 @@
+{
+  "@dmc/proxmox": {
+    "version": "2026.12.06.1",
+    "pulledAt": "2026-12-10T21:26:09.908Z",
+    "files": [
+      ".swamp/pulled-extensions/@dmc/proxmox/files/LICENSE.md",
+      ".swamp/pulled-extensions/@dmc/proxmox/files/README.md",
+      ".swamp/pulled-extensions/@dmc/proxmox/manifest.yaml",
+      ".swamp/pulled-extensions/@dmc/proxmox/models/lib/proxmox.ts",
+      ".swamp/pulled-extensions/@dmc/proxmox/models/proxmox_community_script.ts",
+      ".swamp/pulled-extensions/@dmc/proxmox/models/proxmox_node.ts",
+      ".swamp/pulled-extensions/@dmc/proxmox/models/proxmox_storage.ts",
+      ".swamp/pulled-extensions/@dmc/proxmox/models/proxmox_vm.ts",
+      ".swamp/pulled-extensions/@dmc/proxmox/models/proxmox_vm_extras.ts"
+    ],
+    "checksum": "e5d71638e764837dd8dab060a98879793735bfbffe06608bacb7c5b2f5cc4735",
+    "filesChecksum": "9e16e2c788b0a88137b3f9a87db80d013aa0077d7f1f303da5b1c3adbafee904",
+    "serverUrl": "https://swamp-club.com",
+    "publishedChannel": "stable"
+  },
+  "@swamp/ssh": {
+    "version": "2026.11.26.1",
+    "pulledAt": "2026-12-10T21:26:11.028Z",
+    "files": [
+      ".swamp/pulled-extensions/@swamp/ssh/files/LICENSE.txt",
+      ".swamp/pulled-extensions/@swamp/ssh/files/README.md",
+      ".swamp/pulled-extensions/@swamp/ssh/manifest.yaml",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/checks.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/cidr.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/control_master.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/forwarding.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/hex.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/host_keys.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/hosts.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/identities.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/operations.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/route.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/runner.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/schemas.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/_lib/selectors.ts",
+      ".swamp/pulled-extensions/@swamp/ssh/models/ssh.ts"
+    ],
+    "checksum": "f0264ac35e38c766aa8e09b87e5c09a6829dfdf6901a749d63af8515c3d85b16",
+    "filesChecksum": "1377ecd2497791f1ddabe5a9f2bfc54a9781afa27006bca200dd7b40fdc104e2",
+    "serverUrl": "https://swamp-club.com",
+    "publishedChannel": "stable"
+  },
+  "@webframp/github": {
+    "version": "2026.11.06.1",
+    "pulledAt": "2026-12-10T23:04:12.757Z",
+    "files": [
+      ".swamp/pulled-extensions/@webframp/github/files/LICENSE.md",
+      ".swamp/pulled-extensions/@webframp/github/files/README.md",
+      ".swamp/pulled-extensions/@webframp/github/manifest.yaml",
+      ".swamp/pulled-extensions/@webframp/github/models/github/code_scanning.ts",
+      ".swamp/pulled-extensions/@webframp/github/models/github/repos.ts",
+      ".swamp/pulled-extensions/@webframp/github/models/github/triage.ts"
+    ],
+    "checksum": "01e62e0a476ec99ef78db1963497fbdceb1b5a2d920d872ae295e3fc973c9384",
+    "filesChecksum": "8eaa08a50474e5b7b6d2d3c9ef11bd29b4b60e77980544e38f86e221ea6c1f4d",
+    "serverUrl": "https://swamp-club.com",
+    "publishedChannel": "stable"
+  }
+}

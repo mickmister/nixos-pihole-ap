@@ -5,15 +5,17 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-EXCLUDED = {'.git', '__pycache__', '.pytest_cache'}
+EXCLUDED = {'.git', '__pycache__', '.pytest_cache', 'artifacts', '.swamp',
+            '.swamp-sources.yaml', 'node_modules', '.direnv', '.opencode', '.claude'}
+EXCLUDED_SUFFIXES = ('.pyc', '.qcow2', '.vma', '.zip', '.tar.gz', '.pem.key')
 
 
 def source_files(root=ROOT):
     for path in sorted(root.rglob('*')):
         relative = path.relative_to(root)
-        if any(part in EXCLUDED or part.startswith('result-') for part in relative.parts):
+        if any(part in EXCLUDED or part.startswith('result') for part in relative.parts):
             continue
-        if path.is_file() and path.suffix != '.pyc':
+        if path.is_file() and not path.name.endswith(EXCLUDED_SUFFIXES):
             yield relative.as_posix(), path
 
 

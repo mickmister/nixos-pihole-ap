@@ -3,3 +3,9 @@
 .direnv/
 __pycache__/
 *.py[cod]
+
+# Swamp runtime state, vault keys, pulled extensions and downloaded bundles
+.swamp/
+.swamp-sources.yaml
+node_modules/
+.claude/settings.local.json

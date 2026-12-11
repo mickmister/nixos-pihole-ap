@@ -16,8 +16,10 @@
         src = ./.;
         filter = path: type:
           let name = baseNameOf path;
-          in !(builtins.elem name [ ".git" "__pycache__" ".pytest_cache" "artifacts" ])
-            && !(lib.hasPrefix "result" name) && !(lib.hasSuffix ".pyc" name);
+          in !(builtins.elem name [ ".git" "__pycache__" ".pytest_cache" "artifacts"
+            ".swamp" ".swamp-sources.yaml" "node_modules" ".direnv" ".opencode" ".claude" ])
+            && !(lib.hasPrefix "result" name) && !(lib.hasSuffix ".pyc" name)
+            && !(lib.any (suffix: lib.hasSuffix suffix name) [ ".qcow2" ".vma" ".zip" ".tar.gz" ".pem.key" ]);
       };
       hostDisk = import (nixpkgs + "/nixos/lib/make-disk-image.nix") {
         inherit pkgs lib;

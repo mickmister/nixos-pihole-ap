@@ -1,0 +1,48 @@
+type: '@dmc/proxmox/vm'
+typeVersion: 2026.12.06.1
+id: d2520267-6eb5-49ac-bd29-a2c0db6ef0ef
+name: fireactions-commissioning
+version: 1
+tags: {}
+globalArguments:
+  apiUrl: 'https://tp-pm-1:8006'
+  node: tp-pm-1
+  skipTlsVerify: false
+  caCert: |-
+    -----BEGIN CERTIFICATE-----
+    MIIF3TCCA8WgAwIBAgIUEG9zctxsFvSCRtRVa7yTjXySsM8wDQYJKoZIhvcNAQEL
+    BQAwdjEkMCIGA1UEAwwbUHJveG1veCBWaXJ0dWFsIEVudmlyb25tZW50MS0wKwYD
+    VQQLDCRhM2E1MjUwNS0wYjA5LTRkZjItOWM2OC03ZjE4MmQ4ODE0OTAxHzAdBgNV
+    BAoMFlBWRSBDbHVzdGVyIE1hbmFnZXIgQ0EwHhcNMjYwNDEyMTkzODMwWhcNMzYw
+    NDA5MTkzODMwWjB2MSQwIgYDVQQDDBtQcm94bW94IFZpcnR1YWwgRW52aXJvbm1l
+    bnQxLTArBgNVBAsMJGEzYTUyNTA1LTBiMDktNGRmMi05YzY4LTdmMTgyZDg4MTQ5
+    MDEfMB0GA1UECgwWUFZFIENsdXN0ZXIgTWFuYWdlciBDQTCCAiIwDQYJKoZIhvcN
+    AQEBBQADggIPADCCAgoCggIBAKANBaj7jqDTHK6vQTO31mO7fZ9gzwMlpZ1eAiJm
+    PukfgCRyzzMmTAk7oguTu77LkIR4elwtC8msQeKmhPqeFzf1kezZY0dDJlvy8/Ew
+    HQ1S0aL5HN++/Zyjc9uVIawbaXtLAJs1tA28w49+w59xfcoBzaCIcBdvoyv5UM0P
+    JSpP1WCJ+A+Jymypgf7FAy9Q45czrPfoHD1tHh7pm+hMe0qRCpS1Rmj2owY4UCBR
+    e7yDPoMxvNS9erBhbuZZj1TzcggLM3r8Wk8dIholWP6W5eIrhxkD4c9DigIi+b20
+    jdRm5sh+AzNk9GYIiP/Sr6LTxLbcXSy/4K7DrXnSg9RbXOYIvcfOu0/Yz/PeeRQ0
+    Xpdd66cD6cFAlMH6E+Uk0ugSkDxCZv+ncuP2+1YWgHwyTW8Df/cHVNgWl1vYvs2z
+    sSYOr//4skWNWNTY/7+MkGucjLP/eDYHs8j4JiXAvV5zQVqfkqbWFRXuSNxc2wt+
+    EGGQKYZbHqI2OTFJABuBCQwmcs3eScPzY1rClfhqhRIXIDNhWjjGs6LK0nxBve0P
+    LvqmY/5sXjbvNsS/ZqPVkmS0pJk7GnBHnzTrtUmz0Wce0QB/eexdn6O4sFmEb14z
+    y+wmBOEUBpl9HjBOyygoPJ1kRkAFFWAV0CMBsvK2KihcJCjMpw6XmWYnCHXdq7qQ
+    yxD9AgMBAAGjYzBhMB0GA1UdDgQWBBRvtkvjmCE6fG33hDprXB2v2S4NhTAfBgNV
+    HSMEGDAWgBRvtkvjmCE6fG33hDprXB2v2S4NhTAPBgNVHRMBAf8EBTADAQH/MA4G
+    A1UdDwEB/wQEAwIBBjANBgkqhkiG9w0BAQsFAAOCAgEAe/N4LtBymLuv0F0op1EX
+    7FzR+8an/ia9E6lREdxNn5RT8bgeyTWwTMdENMiVS7PC/os1OGY04gjGdStW/Qiw
+    QC4vi/hoTmalyGk7C8NCljgbTboRldI5/F7WG8bacmFIQ3uNr338qoXhhZotv7Io
+    1GuVw4uCZKlinC2kePeBK5MXNVs61/WuhM/SpdBC3+D4kIIXnx91EWP8cGkoJZYc
+    V+WoIiZDa+BrjNVJ8CqJwIGNUIBhQTWSND8XKsf+2Ru5lMM6ltr84POlCnTDVYO8
+    zqGrAsbemHn+UTR64pajZoEuCMxduf0VPZ7sKJe7jVQbpYYRPs3voDSB0gqmWKL2
+    LSfr7rxsoBcoPoqvcXQXv4+87SCAkSxHErHeVnAi8gfdGDeiiYp6M+ATDBWtH7zQ
+    94Ccemj9c0J86cazkqaVATU1Uu+HOCz7e6rzffMtpUcDLddqNK+/9ZofwSEyKrWf
+    6t7H8ynuTNn9GxW2puBLXXETsKby9DLZ3Hk9DDOK4bjlquontWGR1TbA9fMMKAMJ
+    uR9zSd3QXWG8vXwvO8MPIeWww0BTFd4c7DogG4aNJr6LCdooji4I8j/CthaDBjbc
+    sTy7AIxNi5FNPxknSGstsN4cXVOXHvoL8td8tdI+xd8SoVQUwSgd3BBY4p/rolpE
+    Wjt+SJN4HCCgGA6TKu3qgx8=
+    -----END CERTIFICATE-----
+  tokenId: 'swamp@pve!inventory'
+  tokenSecret: '${{ vault.get("default", "proxmox-token-secret") }}'
+methods: {}

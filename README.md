@@ -4,6 +4,13 @@ A shared repository for purpose-built NixOS systems. Initial targets are an
 Ethernet-first Raspberry Pi 4 security gateway and a Proxmox VM hosting
 FireActions/Firecracker runners.
 
+## Bootstrap and deployment
+
+See [manual pull-based host updates](docs/bootstrap-updates.md) for the one-time
+bootstrap, runtime-injected administrator key, isolated management commissioning,
+and pending target acceptance gates. [Swamp deployment](docs/swamp-deployment.md)
+maintains the original commissioning definitions and explicitly old image pins.
+
 ## Structure
 
 ```text
