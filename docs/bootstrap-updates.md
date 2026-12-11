@@ -18,17 +18,38 @@ this change. The public pull reference is:
 github:mickmister/nixos-pihole-ap/deploy/fireactions#fireactions-proxmox
 ```
 
-On the appliance, with no jobs running (operator responsibility):
+Before updating, satisfy the management and root-space gates below. On the
+appliance as `fireactions-admin`, with no jobs running (operator responsibility):
 
 ```sh
-sudo systemctl start nixos-upgrade.service
+sudo /run/current-system/sw/bin/systemctl start nixos-upgrade.service
 systemctl status nixos-upgrade.service --no-pager
-journalctl -u nixos-upgrade.service --no-pager
+systemctl show nixos-upgrade.service --property=Result --property=ExecMainStatus
 readlink /run/current-system
 readlink /nix/var/nix/profiles/system
-# Inspect the successful build/profile and boot entries before proceeding.
-sudo systemctl reboot
-# After reconnecting, verify the running generation and application health.
+```
+
+The unprivileged status command may show only limited status, not service logs;
+a completed oneshot may be inactive rather than running. Check the start result,
+`Result` and `ExecMainStatus`, and the staged profile. `fireactions-admin` is in
+neither `systemd-journal` nor `wheel`; its only sudo permissions are the exact
+service-start and reboot commands shown here. It cannot use sudo for journal
+inspection. If detailed diagnostics are needed, a separately authorized trusted
+operator must inspect `journalctl -u nixos-upgrade.service --no-pager` through the
+approved guest-agent/console/recovery path with journal access. Do not interpret
+an empty or inaccessible journal as build success, or grant broader privileges
+just to follow this runbook.
+
+Inspect the successful build/profile and boot entries (using that trusted path
+where needed) before proceeding. Only then, as `fireactions-admin`:
+
+```sh
+sudo /run/current-system/sw/bin/systemctl reboot
+```
+
+After reconnecting, verify the running generation and application health:
+
+```sh
 readlink /run/current-system
 nixos-version
 systemctl --failed
@@ -39,18 +60,46 @@ Native `system.autoUpgrade` builds with `operation = "boot"`, `upgrade = false`,
 not an update of nixpkgs inputs. `nixos-upgrade.timer` is disabled, not merely
 unlinked. No automatic reboot, GC, monitoring, draining, or unattended schedule
 is added. The service start waits for the build; investigate a failure instead
-of rebooting blindly. The live generation remains unchanged until explicit
-reboot. Keep the prior boot generation for console/offline rollback.
+of rebooting blindly. `boot` stages the next boot configuration; it does **not**
+activate new SSH settings, firewall rules or key-file paths in the live system.
+A successful service completion is not proof that the new login works. For an
+SSH/key-path migration, preserve the old key and access path until login on the
+new boot is verified, and retain an independent console/offline recovery route.
+
+## Recovery and persistent state
+
+Retain the prior NixOS generation and verify access to the boot menu through the
+trusted console. Selecting that generation is a manual recovery path, **not**
+automatic failed-boot rollback; none is configured here. Recover offline if the
+console/boot path is unusable. Do not prune the recovery generation before the
+new boot and application health are accepted.
+
+NixOS generation rollback changes system software/configuration, not persistent
+state. It does not roll back administrator or SSH host keys, runtime JSON/config,
+secrets, controller state, evidence, or containerd data/guest images. Reconcile
+schema compatibility and state recovery separately before migrations; do not
+restore revoked authorization or resurrect deleted jobs/state just to match an
+older generation. Neither a reboot nor a generation rollback is a state backup.
 
 ## Management network is a commissioning input
 
-SSH is enabled but **no port is opened by default**. No ready connectivity is
-claimed. Provide an intentionally isolated management NIC/network and route,
-verify its real guest interface name, then commit site configuration such as:
+SSH is enabled but **no port is opened by default**. The empty
+`managementInterfaces` list deliberately blocks SSH ingress through this firewall;
+no ready connectivity is claimed. The current site topology/interface input is
+unknown: resolving it is a **first-image gate**, not a post-build assumption.
+Provide an intentionally isolated management NIC/network and route, verify its
+real guest interface name, then commit site configuration such as this placeholder
+(not an assertion that the site has an interface named `management0`):
 
 ```nix
 services.fireactionsBootstrap.managementInterfaces = [ "management0" ];
 ```
+
+Before building the first image, ensure the **same explicit site
+`managementInterfaces` configuration is committed in both the image's
+`fireactions-proxmox` configuration and the `deploy/fireactions` pull output**.
+Review both source revisions; an image-only override can lose access on the
+first update reboot. Do not build until these site inputs are resolved.
 
 This opens TCP 22 only on the named interface. Use an upstream management ACL
 restricting operator sources, or add a reviewed source-restricted guest rule
@@ -65,6 +114,29 @@ and archive retrieval, locked upstream sources, and Nix binary caches (including
 cache.nixos.org). Source builds can need additional upstream domains and space.
 Plan host management egress separately; do not relax job proxy/firewall rules.
 This initial repository path is public and embeds no GitHub token.
+
+## OS disk capacity is an update gate
+
+The [image definition](../flake.nix) uses `diskSize = "auto"` with
+`additionalSpace = "2048M"`: the first image is automatically sized for its
+contents plus 2 GiB spare, **not** automatically provisioned as the proposed
+64-GiB OS disk. Before updates, the operator must provision/grow the OS disk,
+partition and root filesystem as needed through the approved storage/recovery
+procedure, then verify actual usable root space on the target:
+
+```sh
+df -h /
+df -h /nix
+```
+
+Check the filesystem holding `/nix` too if separate. A larger virtual disk alone
+is not proof that the root filesystem grew. Allow room for concurrent old/new
+Nix closures plus downloads and scratch/build space; no measured minimum or
+successful target growth is claimed here. Keep old recovery closures and assess
+space before each update; no automatic GC is provided. A larger thinpool/data
+disk is separate from root capacity and does not supply root build space.
+GitHub/source retrieval and access to Nix caches do not prove that custom runtime
+derivations are prebuilt/substitutable; local source builds may be required.
 
 ## First administrator key injection (not yet proven on target)
 
@@ -85,8 +157,10 @@ Git, Nix expressions, images, telemetry or maintained runbooks. If file-write is
 unavailable, use offline recovery: shut down, mount the OS filesystem and create
 or repair the file as root. A virtual console is not a password backdoor.
 
-Required state (also check `/`, `/var`, `/var/lib` are root-owned and not
- group/other writable, and that no path component is a symlink):
+Required state: the following provisioning commands are for a separately
+trusted root operator through the approved injection/recovery path, **not** the
+restricted `fireactions-admin` shell. Also check `/`, `/var`, `/var/lib` are
+root-owned and not group/other writable, and no path component is a symlink:
 
 ```sh
 install -d -o root -g root -m 0755 /var/lib/fireactions-admin
