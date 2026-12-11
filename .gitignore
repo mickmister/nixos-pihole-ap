@@ -1,3 +1,16 @@
 /result
 /result-*
 .direnv/
+
+# BEGIN swamp managed section - DO NOT EDIT
+
+# Runtime data (not needed in version control)
+.swamp/
+
+# Local extension sources (developer-specific, not shared)
+.swamp-sources.yaml
+# END swamp managed section
+
+# Machine-local agent configuration and dependencies
+.claude/settings.local.json
+node_modules/
