@@ -9,3 +9,11 @@ __pycache__/
 .swamp-sources.yaml
 node_modules/
 .claude/settings.local.json
+
+# Retained personal commissioning source; never package or import as a path flake.
+/site-local/
+# Existing tracked paths require parent-authorized git rm --cached migration.
+/.swamp.yaml
+/models/
+/vaults/
+/proxmox-ca.pem

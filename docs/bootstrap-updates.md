@@ -12,7 +12,7 @@ Subsequent host updates need no QCOW2 upload.
 
 The operator/maintainer must first create/publish `deploy/fireactions` containing
 accepted source and its committed `flake.lock`. No publication is performed by
-this change. The public pull reference is:
+this change. The existing site's explicit public pull reference is (not the reusable module default):
 
 ```
 github:mickmister/nixos-pihole-ap/deploy/fireactions#fireactions-proxmox
@@ -80,6 +80,17 @@ secrets, controller state, evidence, or containerd data/guest images. Reconcile
 schema compatibility and state recovery separately before migrations; do not
 restore revoked authorization or resurrect deleted jobs/state just to match an
 older generation. Neither a reboot nor a generation rollback is a state backup.
+
+## Reusable module and generic host
+
+`services.fireactionsBootstrap.updateFlake` defaults to null: generic hosts
+have no manual upgrade service until an explicit trusted reference including
+`#output` is selected. The existing `hosts/fireactions-proxmox.nix` sets the
+agreed deploy reference explicitly, preserving its behavior. The independent
+`hosts/appliance.nix` output has no FireActions runtime or private-site dependency
+and keeps SSH ingress closed. Its one-NIC PCI-path/DHCP contract and unresolved
+deployment inputs are described in [Swamp deployment](swamp-deployment.md).
+Neither generic evaluation nor local checksum tests prove deployment readiness.
 
 ## Management network is a commissioning input
 
@@ -213,8 +224,10 @@ builds are separate accepted follow-up work, not implemented here.
 
 Swamp `.swamp/` (vault keys, caches, pulled extensions, downloaded bundles),
 local dependency/agent caches and disk/archive outputs are excluded from both
-`deliverySource` and its source-manifest traversal. Maintained definitions,
-extension checksums and the public CA remain bundled. Use a Git-tracked checkout
+`deliverySource` and its source-manifest traversal. Site definitions, vault definitions, workspace marker, public CA and ignored
+`site-local/` are now excluded. Public upstream extension checksums remain bundled.
+See [Swamp migration](swamp-deployment.md) for parent-authorized untracking and
+clean Git checkout requirements before the first generic source import. Use a Git-tracked checkout
 for flake evaluation: Nix's initial `path:` flake import happens *before* the
 inner cleanSource filter, so never point it at a directory containing secret or
 multi-GB runtime state. No filter can make arbitrary secret placement safe.

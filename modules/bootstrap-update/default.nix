@@ -2,6 +2,13 @@
 let
   cfg = config.services.fireactionsBootstrap;
 in {
+  options.services.fireactionsBootstrap.updateFlake = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    example = "github:example/appliance/accepted#appliance";
+    description = "Explicit trusted pull-update flake output. Null disables manual upgrade until a reviewed release/site selects it; no upstream privilege is implied.";
+  };
+
   options.services.fireactionsBootstrap.managementInterfaces = lib.mkOption {
     type = lib.types.listOf lib.types.str;
     default = [];
@@ -13,11 +20,14 @@ in {
     assertions = [{
       assertion = lib.all (name: name != "" && !(lib.hasPrefix "fa" name) && !(lib.hasInfix "+" name) && !(lib.hasInfix "*" name)) cfg.managementInterfaces;
       message = "Bootstrap SSH requires explicit non-job management interfaces (no fa interfaces or wildcards).";
+    } {
+      assertion = cfg.updateFlake == null || (cfg.updateFlake != "" && lib.hasInfix "#" cfg.updateFlake && !(lib.hasInfix "\n" cfg.updateFlake));
+      message = "Bootstrap updateFlake must be an explicit nonempty trusted flake reference including #output.";
     }];
     nix.settings.experimental-features = [ "nix-command" "flakes" ];
     system.autoUpgrade = {
-      enable = true;
-      flake = "github:mickmister/nixos-pihole-ap/deploy/fireactions#fireactions-proxmox";
+      enable = cfg.updateFlake != null;
+      flake = cfg.updateFlake;
       operation = "boot";
       upgrade = false;
       flags = [ "--no-write-lock-file" ];

@@ -1,0 +1,40 @@
+id: 7dc18077-06b3-44e1-94d8-f469c123d93b
+name: fireactions-inspect-appliance
+version: 1
+description: 'Planning only. Ordered prerequisite inspection and local digest verification, then an explicit provisioning blocker.'
+inputs:
+  properties:
+    appliance:
+      type: string
+      description: Name of a locally configured appliance behavior
+  required: [appliance]
+jobs:
+  - name: prerequisites
+    steps:
+      - name: inspect
+        task:
+          type: behavior
+          behavior: ${{ inputs.appliance }}
+          methodName: inspect
+  - name: release
+    dependsOn:
+      - job: prerequisites
+        condition:
+          type: succeeded
+    steps:
+      - name: verify
+        task:
+          type: behavior
+          behavior: ${{ inputs.appliance }}
+          methodName: verifyRelease
+  - name: capability-gate
+    dependsOn:
+      - job: release
+        condition:
+          type: succeeded
+    steps:
+      - name: stop-before-writes
+        task:
+          type: behavior
+          behavior: ${{ inputs.appliance }}
+          methodName: requireProvisioningSupport

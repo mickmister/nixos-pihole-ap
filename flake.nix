@@ -16,10 +16,23 @@
         src = ./.;
         filter = path: type:
           let name = baseNameOf path;
-          in !(builtins.elem name [ ".git" "__pycache__" ".pytest_cache" "artifacts"
-            ".swamp" ".swamp-sources.yaml" "node_modules" ".direnv" ".opencode" ".claude" ])
+              relative = lib.removePrefix ((toString ./.) + "/") (toString path);
+          in !(relative == "models" || lib.hasPrefix "models/" relative
+            || builtins.elem name [ ".git" "__pycache__" ".pytest_cache" "artifacts"
+            ".swamp" ".swamp.yaml" ".swamp-sources.yaml" "site-local" "vaults" "proxmox-ca.pem"
+            "node_modules" ".direnv" ".opencode" ".claude" ])
             && !(lib.hasPrefix "result" name) && !(lib.hasSuffix ".pyc" name)
             && !(lib.any (suffix: lib.hasSuffix suffix name) [ ".qcow2" ".vma" ".zip" ".tar.gz" ".pem.key" ]);
+      };
+      applianceHost = lib.nixosSystem { inherit system; modules = [ ./hosts/appliance.nix ]; };
+      applianceDisk = import (nixpkgs + "/nixos/lib/make-disk-image.nix") {
+        inherit pkgs lib;
+        config = applianceHost.config;
+        name = "nixos-updateable-appliance-qcow2";
+        format = "qcow2";
+        partitionTableType = "legacy";
+        diskSize = "auto";
+        additionalSpace = "2048M";
       };
       hostDisk = import (nixpkgs + "/nixos/lib/make-disk-image.nix") {
         inherit pkgs lib;
@@ -36,9 +49,12 @@
         proxmoxGuest = import ./hardware/proxmox;
         piGateway = import ./targets/pi-gateway;
         fireactionsProxmox = import ./targets/fireactions-proxmox;
+        applianceBootstrap = import ./modules/bootstrap-update;
       };
       nixosConfigurations.fireactions-proxmox = host;
+      nixosConfigurations.appliance = applianceHost;
       packages.${system} = runtime // guests // {
+        appliance-qcow2 = applianceDisk;
         qemu-tools = pkgs.buildEnv {
           name = "fireactions-ordinary-boot-tools";
           paths = [ pkgs.qemu_kvm pkgs.e2fsprogs ];

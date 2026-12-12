@@ -1,0 +1,32 @@
+{
+  "id": "00000000-0000-4000-8000-000000000001",
+  "name": "example-appliance",
+  "version": 1,
+  "type": "@mickmister/fireactions/appliance",
+  "typeVersion": "2026.12.12.1",
+  "globalArguments": {
+    "nodeBehavior": "REPLACE-node",
+    "vmBehavior": "REPLACE-vm",
+    "vmid": 999999,
+    "vmName": "replace-appliance",
+    "owner": "00000000-0000-4000-8000-000000000000",
+    "cores": 1,
+    "memoryMiB": 1024,
+    "osDiskGiB": 32,
+    "diskStorage": "REPLACE-storage",
+    "network": {
+      "mode": "existing-isolated",
+      "bridge": "REPLACE-net",
+      "isolationEvidence": "REPLACE-reviewed-ACL-and-topology-record",
+      "dhcpEvidence": "REPLACE-DHCP-backend-and-lease-proof",
+      "operatorRouteEvidence": "REPLACE-approved-route-proof"
+    },
+    "release": {
+      "sourceRevision": "0000000000000000000000000000000000000000",
+      "assetId": "REPLACE-immutable-release-asset-id",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "localDisk": "/REPLACE/verified-disk.qcow2",
+      "updateFlake": "github:example/appliance/REPLACE-accepted#appliance"
+    }
+  }
+}
