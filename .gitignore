@@ -17,3 +17,8 @@ node_modules/
 /models/
 /vaults/
 /proxmox-ca.pem
+# Preserved runnable Mac commissioning sources. Parent must untrack explicitly.
+/extensions/models/github_delivery.ts
+/extensions/models/github_research.ts
+/extensions/models/proxmox_commissioning.ts
+/extensions/models/proxmox_image_upload.ts

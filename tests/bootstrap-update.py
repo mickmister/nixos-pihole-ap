@@ -77,6 +77,19 @@ class Bootstrap(unittest.TestCase):
         self.assertFalse(selected['timer'])
         self.assertEqual(selected['assertions'], [])
 
+    def test_prepared_wrapper(self):
+        selected = evaluate('{ imports = [ /work/modules/prepared-appliance ]; fireactionsPrepared.updateFlake = "github:example/appliance/accepted#appliance"; }', host='appliance')
+        self.assertEqual(selected['updateFlake'], 'github:example/appliance/accepted#appliance')
+        self.assertEqual(selected['interfaces']['management0']['allowedTCPPorts'], [22])
+        self.assertEqual(selected['operation'], 'boot')
+        self.assertFalse(selected['reboot'])
+        self.assertFalse(selected['timer'])
+        self.assertEqual(selected['assertions'], [])
+        expr = f'''let c = (import ({NIXPKGS} + "/nixos/lib/eval-config.nix") {{ system = "x86_64-linux"; modules = [ /work/modules/prepared-appliance ]; }}).config; in c.services.fireactionsBootstrap.updateFlake'''
+        missing = subprocess.run(['docker', 'exec', 't02-nix', 'nix-instantiate', '--eval', '--strict', '-E', expr], capture_output=True, text=True)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn('has no value', missing.stderr)
+
     def test_auth_and_firewall(self):
         c = self.config
         self.assertEqual(c['password'], '!')
@@ -125,6 +138,48 @@ class Bootstrap(unittest.TestCase):
         '''
         subprocess.run(['docker', 'exec', '-i', 't02-nix', 'sh'], input=shell, text=True, check=True)
 
+    def test_commission_helper_key_safety(self):
+        expr = f'''let c = (import ({NIXPKGS} + "/nixos/lib/eval-config.nix") {{ system = "x86_64-linux"; modules = [ /work/modules/prepared-appliance {{ fireactionsPrepared.updateFlake = "github:example/appliance/accepted#appliance"; }} ]; }}).config; p = builtins.head (builtins.filter (p: (p.name or "") == "fireactions-commission") c.environment.systemPackages); in p.text'''
+        rendered = json.loads(subprocess.check_output(['docker', 'exec', 't02-nix', 'nix-instantiate', '--eval', '--strict', '--json', '-E', expr]))
+        subprocess.run(['bash', '-n'], input=rendered, text=True, check=True)
+        # Exercise actual trust/key-install shell, not JSON-output or real service/NIC/lock.
+        body = rendered[rendered.index('test "$(id -u)"'):rendered.index('keyFingerprint=""')]
+        body = body.replace('exec 9>/run/fireactions-commission.lock\nflock -x 9', ': # fixture: locking not tested')
+        body = body.replace('dir=/var/lib/fireactions-admin', 'dir=$d/admin')
+        body = body.replace('for p in / /var /var/lib "$dir" "$file" /etc /etc/ssh /etc/ssh/ssh_host_ed25519_key.pub;', 'for p in "$d" "$dir" "$file";')
+        body = body.replace('test -d /sys/class/net/management0', ': # fixture NIC')
+        body = body.replace('test "$(systemctl show nixos-upgrade.service -p LoadState --value)" = loaded', ': # fixture service')
+        body = body.replace('if systemctl is-enabled nixos-upgrade.timer >/dev/null 2>&1; then exit 1; fi', ': # fixture timer')
+        setup = '''set -eu
+        export PATH=/nix/store/rlpaxkb57njfnb6kx2i5janj4p8jbjv0-diffutils-3.12/bin:$PATH
+        d=$(mktemp -d)
+        trap 'rm -rf "$d"' EXIT
+        chmod 0755 "$d"
+        mkdir "$d/admin"
+        chmod 0755 "$d/admin"
+        : > "$d/admin/authorized_keys"
+        chmod 0644 "$d/admin/authorized_keys"
+        ssh-keygen -q -t ed25519 -N '' -f "$d/key"
+        key=$(cut -d ' ' -f 1,2 "$d/key.pub")
+        cat > "$d/helper" <<'HELPER'
+''' + 'set -eu\n' + body + '''
+HELPER
+        export d
+        bash "$d/helper" install "$key"
+        test "$(cat "$d/admin/authorized_keys")" = "$key"
+        bash "$d/helper" install "$key"
+        if bash "$d/helper" install "$key; touch $d/owned"; then exit 1; fi
+        test ! -e "$d/owned"
+        chmod 0666 "$d/admin/authorized_keys"
+        if bash "$d/helper" install "$key"; then exit 1; fi
+        chmod 0644 "$d/admin/authorized_keys"
+        mv "$d/admin/authorized_keys" "$d/real"
+        ln -s "$d/real" "$d/admin/authorized_keys"
+        if bash "$d/helper" install "$key"; then exit 1; fi
+        test "$(cat "$d/real")" = "$key"
+        '''
+        subprocess.run(['docker', 'exec', '-i', 't02-nix', 'bash'], input=setup, text=True, check=True)
+
     def test_source_filters(self):
         spec = importlib.util.spec_from_file_location('manifest', ROOT / 'tools/host-install/source-manifest.py')
         module = importlib.util.module_from_spec(spec)
@@ -135,6 +190,8 @@ class Bootstrap(unittest.TestCase):
                          'node_modules/cache', 'artifacts/disk', 'result/file',
                          'x.zip', 'x.tar.gz', 'proxmox-ca.pem', 'vaults/local_encryption/definition.yaml',
                          '.swamp.yaml', 'site-local/commissioning/identity.json',
+                         'extensions/models/github_delivery.ts', 'extensions/models/github_research.ts',
+                         'extensions/models/proxmox_commissioning.ts', 'extensions/models/proxmox_image_upload.ts',
                          'extensions/models/upstream_extensions.json']:
                 p = root / name
                 p.parent.mkdir(parents=True, exist_ok=True)

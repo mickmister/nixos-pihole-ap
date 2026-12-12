@@ -1,8 +1,9 @@
 # Swamp appliance extension and site migration
 
 Reusable package: [`extensions/behaviors/fireactions`](../extensions/behaviors/fireactions/README.md).
-It is pre-alpha planning code and deliberately **does not provision an appliance**.
-Read its supported-version commands, capability gaps and publication gates before use.
+It now implements a narrow existing-isolated-SDN commissioning path; it is still
+pre-alpha, unreviewed and NOT target accepted. Manifest: `extensions/fireactions.yaml`.
+Read supported-version commands, external approval contracts and publication gates before use.
 V1 scope remains updateable appliance only: no runner registration/jobs, authority
 credentials, runtime storage integration, monitoring or drain.
 
@@ -16,21 +17,28 @@ complete. This leaves the Mac's local files, definition IDs, vault configuration
 and data references intact; do not run `swamp init --force`, regenerate IDs or copy
 vault keys. No real vault state was read. Values were never tracked here.
 
-The four original local commissioning/research TypeScript files have been moved
-byte-for-byte into ignored `site-local/commissioning/extensions/models/`. Their
-source identities and historical artifact pins are unchanged. They are legacy
-site code, not public installer architecture. To restore existing Mac behavior,
-keep those original files at their original local ignored paths or add the local
-commissioning source with `swamp extension source add` after reviewing paths.
-Their original relative private dependency imports assume their original
-`extensions/models/` location; the retained archive is **not runnable in place**.
-Do not overwrite a Mac's newer local edits with the archive. Parent may elect to
-keep original paths and untrack rather than accept the proposed move. Do not
-reuse the old disk as if it included bootstrap changes.
+The four original local commissioning/research TypeScript files are restored
+byte-for-byte at ORIGINAL `extensions/models/` paths, with explicit per-file
+ignores and deliverySource/source-manifest exclusions. The additional ignored
+`site-local/commissioning/extensions/models/` archive remains only a backup.
+Original relative private imports remain runnable with the existing Mac pulled
+upstream installation; no moved-relative-import migration is required. Preserve
+newer Mac edits, definition IDs and historical artifact pins. Do not reuse old
+commissioning disks as if they contained new bootstrap changes.
+
+Exact parent-only index migration (NOT executed by this worker):
+```
+git rm --cached -- .swamp.yaml proxmox-ca.pem
+git rm -r --cached -- models vaults
+git rm --cached -- extensions/models/github_delivery.ts extensions/models/github_research.ts extensions/models/proxmox_commissioning.ts extensions/models/proxmox_image_upload.ts
+```
+Each planned tracked deletion preserves the SAME local path; no secret copying,
+state deletion, reinitialization, staging by this worker or history rewrite.
 
 `extensions/models/upstream_extensions.json` is a public dependency pin record,
-not site state. Do not change pins without reviewing upstream. The extension uses
-supported cross-behavior calls rather than importing another user's cache files.
+not site state. Do not change pins without reviewing upstream. The public installer
+removed its unused upstream dependency: it uses scoped secure REST adapters, not
+private pulled-cache imports or unverified upstream connection definitions.
 
 ## Source isolation
 
@@ -56,12 +64,16 @@ contents. An old commit or dirty tracked site files defeats this guarantee.
 FireActions runtime, manual update source selected or SSH ingress opening. Its
 single outer virtio net0 contract uses QEMU i440fx PCI `0000:00:12.0`, renamed
 `management0`, with IPv4 DHCP. The installer must verify that path/model/machine
-and exactly one NIC on a proven isolated network; it does not do so yet. DHCP
+and exactly one NIC on a revision-approved isolated SDN network; source checks
+are implemented, while actual PCI/link/packet behavior remains target acceptance. DHCP
 service, DNS, egress and operator route are deployment inputs, not provided by a
 bridge. A reviewed public site/release wrapper must set both
 `services.fireactionsBootstrap.updateFlake` and approved
 `managementInterfaces = [ "management0" ]` in the bootstrap **and** pull output.
-No private/impure local reads. Unresolved inputs mean not deployment-ready.
+`modules/prepared-appliance` requires an explicit update source; public
+`templates/appliance/flake.nix` selects one host for both disk and pull generation
+and checks management0/update consistency. No private/impure local reads.
+Unresolved inputs mean not deployment-ready.
 
 Root disk remains legacy BIOS/virtio with partition/filesystem grow-on-boot;
 virtual capacity is not evidence root grew. Keep independent recovery access and

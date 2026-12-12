@@ -2,6 +2,7 @@
 let
   cfg = config.services.fireactionsBootstrap;
 in {
+  imports = [ ./commission.nix ];
   options.services.fireactionsBootstrap.updateFlake = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
     default = null;

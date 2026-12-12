@@ -14,7 +14,8 @@ EXCLUDED_SUFFIXES = ('.pyc', '.qcow2', '.vma', '.zip', '.tar.gz', '.pem.key')
 def source_files(root=ROOT):
     for path in sorted(root.rglob('*')):
         relative = path.relative_to(root)
-        if relative.parts[0] == 'models' or any(part in EXCLUDED or part.startswith('result') for part in relative.parts):
+        legacy = {'github_delivery.ts', 'github_research.ts', 'proxmox_commissioning.ts', 'proxmox_image_upload.ts'}
+        if (relative.parts[:2] == ('extensions', 'models') and path.name in legacy) or relative.parts[0] == 'models' or any(part in EXCLUDED or part.startswith('result') for part in relative.parts):
             continue
         if path.is_file() and not path.name.endswith(EXCLUDED_SUFFIXES):
             yield relative.as_posix(), path

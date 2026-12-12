@@ -21,6 +21,7 @@
             || builtins.elem name [ ".git" "__pycache__" ".pytest_cache" "artifacts"
             ".swamp" ".swamp.yaml" ".swamp-sources.yaml" "site-local" "vaults" "proxmox-ca.pem"
             "node_modules" ".direnv" ".opencode" ".claude" ])
+            && !(builtins.elem relative [ "extensions/models/github_delivery.ts" "extensions/models/github_research.ts" "extensions/models/proxmox_commissioning.ts" "extensions/models/proxmox_image_upload.ts" ])
             && !(lib.hasPrefix "result" name) && !(lib.hasSuffix ".pyc" name)
             && !(lib.any (suffix: lib.hasSuffix suffix name) [ ".qcow2" ".vma" ".zip" ".tar.gz" ".pem.key" ]);
       };
@@ -50,6 +51,7 @@
         piGateway = import ./targets/pi-gateway;
         fireactionsProxmox = import ./targets/fireactions-proxmox;
         applianceBootstrap = import ./modules/bootstrap-update;
+        preparedAppliance = import ./modules/prepared-appliance;
       };
       nixosConfigurations.fireactions-proxmox = host;
       nixosConfigurations.appliance = applianceHost;
@@ -133,6 +135,10 @@
         fireactions-runtime = import ./modules/fireactions/runtime-package.nix { inherit pkgs; };
         inherit fireactions;
         default = fireactions;
+      };
+      templates.appliance = {
+        path = ./templates/appliance;
+        description = "Explicit same-output initial-image and manual-pull appliance wrapper";
       };
       checks.${system} = {
         inherit fireactions;

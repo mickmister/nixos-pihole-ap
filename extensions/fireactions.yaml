@@ -1,0 +1,19 @@
+manifestVersion: 1
+name: '@mickmister/fireactions'
+version: '2026.12.12.2'
+description: 'Existing isolated SDN appliance commissioning; target acceptance pending. Managed SDN creation unsupported.'
+behaviors:
+  - fireactions/appliance.ts
+workflows:
+  - fireactions-install-appliance.yaml
+additionalFiles:
+  - behaviors/fireactions/transport.ts
+  - behaviors/fireactions/README.md
+  - behaviors/fireactions/examples/appliance.yaml
+  - behaviors/fireactions/examples/config.json
+platforms:
+  - linux-x86_64
+  - darwin-aarch64
+labels:
+  - nixos
+  - appliance

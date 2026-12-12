@@ -1,116 +1,143 @@
-# @mickmister/fireactions — pre-alpha, NOT an installer yet
+# @mickmister/fireactions — existing isolated SDN appliance path
 
-Source-only package candidate for an updateable NixOS appliance. Supported CLI:
-`20261210.210135.0-sha.bdec7a12` (workspace pin). Namespace selection is not
-registry ownership or publication. No license has been assigned by this change;
-maintainer licensing approval is a publication gate.
+Pre-alpha, unreviewed, NOT publication/target accepted. License unspecified: parent
+must choose it and prove namespace ownership before distribution. V1 stops at an
+updateable NixOS appliance; no runners/jobs/provider/policy setup. No automatic
+reboot, deletion or image replacement during later native pull updates.
 
-## Implemented
+## Public layout and tools
 
-Strict nonsecret explicit planning schema, ordered read-only upstream inspection,
-streamed local disk SHA256 verification and a deliberate stop before remote writes.
-Source revision + immutable asset identity + digest must come from an independently
-reviewed release record. A checksum does not attest that an asset came from the
-claimed source. No mutable latest selection or cache-filename trust. Examples are
-syntactic fixtures, not approved sizing, network, release or operator inputs.
+Manifest: `extensions/fireactions.yaml` (typed-directory resolution). Behavior and
+its relative transport import: `extensions/behaviors/fireactions/`. Workflow:
+`extensions/workflows/fireactions-install-appliance.yaml`. Explicit allowlist only;
+no personal models, CA, vaults, workspace marker, old commissioning sources, tests
+or archives are included. The pinned CLI file resolver and discovery API were
+executed offline; see implementation evidence for the bounded regex graph caveat.
+Do NOT mount this personal checkout as a source before parent finishes untracking.
+Use a clean generic checkout, or direct-content source registration restricted to
+the public behavior directory plus a separate workflow source:
 
-`inspect-appliance.yaml` uses explicit succeeded job dependencies. It **always
-fails at capability-gate**; it must not be marketed as successful commissioning.
-It does not interpret inventory or permissions as proof of effective readiness.
-No private keys, API credentials or connection settings are accepted here. Existing
-upstream node/vm definitions keep secrets in `${{ vault.get(...) }}` expressions
-and must use `skipTlsVerify: false` plus the site's CA where needed. Never pass
-credentials as method arguments or disable TLS/hostname verification.
-
-Calls use supported `context.runModel`, not private package imports or subprocess
-Swamp invocations. `@dmc/proxmox@2026.12.06.1` archive SHA256 is
-`e5d71638e764837dd8dab060a98879793735bfbffe06608bacb7c5b2f5cc4735`.
-Restore through the supported dependency installer and review the resulting lock.
-Workflow/behavior separation follows Swamp `design/primitives/workflows.md` and
-`design/primitives/extensions.md` at the supported tag.
-
-## Commands (maintainer/operator, not executed against a target)
-
-Use the exact supported `swamp`, not the older CLI on this host's default PATH.
-In a **fresh empty development workspace** (do not reinitialize an existing Mac):
-
-```sh
-swamp repo init --tool none --no-vault
-swamp extension pull @dmc/proxmox@2026.12.06.1
-swamp extension source add /absolute/path/to/this/repository
-swamp behavior type describe @mickmister/fireactions/appliance --json
-swamp behavior create @mickmister/fireactions/appliance my-appliance
-# Edit generated definition with explicit reviewed config; do not copy fixture IDs.
-swamp workflow validate fireactions-inspect-appliance --json
-swamp workflow run fireactions-inspect-appliance --input appliance=my-appliance --json
+```
+swamp extension source add /ABS/CHECKOUT/extensions/behaviors/fireactions --only behaviors
+swamp extension source add /ABS/CHECKOUT/extensions/workflows --only workflows
 ```
 
-The last command is read-only planning/local verification and intentionally stops.
-From a clean source checkout initialized for Swamp, quality/package commands are:
+CLI pin: `20261210.210135.0-sha.bdec7a12` (official `/tmp/fa-pinned/swamp` in this
+worker only). Install/check the official pinned release for reusable workspaces,
+not the default PATH August binary. Deno is Swamp-managed: this worker executable
+was located at `../.workflow-evidence/swamp-appliance-extension-1/.swamp/deno/deno`
+(2.9.8), cache sibling `deno-cache`. Reusable equivalent is the initialized
+workspace's `.swamp/deno/deno` and explicit `DENO_DIR` to its managed cache, or an
+operator-installed Deno 2 executable. No private package imports depend on these
+worker paths. Requires local curl and OS public roots, or supplied PEM CA.
 
-```sh
-swamp extension fmt extensions/behaviors/fireactions/manifest.yaml --check --json
-swamp extension quality extensions/behaviors/fireactions/manifest.yaml --json
-swamp extension push extensions/behaviors/fireactions/manifest.yaml --dry-run --json
-# No publish command is authorized by this work.
+```
+DENO=/ABS/WORKSPACE/.swamp/deno/deno
+export DENO_DIR=/ABS/WORKSPACE/.swamp/deno-cache
+$DENO check extensions/behaviors/fireactions/appliance.ts
+$DENO test --allow-read --allow-write extensions/behaviors/fireactions/appliance_test.ts
+$DENO lint extensions/behaviors/fireactions/*.ts
+swamp extension fmt extensions/fireactions.yaml --check --json
+swamp extension quality extensions/fireactions.yaml --json
+swamp extension push extensions/fireactions.yaml --dry-run --json
 ```
 
-Quality and dry-run build/cache the archive; there is no separate `package`
-subcommand in this version. Auth gate currently blocks all these commands here
-with `auth_gate_blocked`, `no_credential`; clean install, archive construction and
-quality are **not passed**. Do not bypass the account gate. After authorized login,
-run these commands and inspect the archive allowlist before any beta publication.
+Last three actually stop at `auth_gate_blocked/no_credential`. Human
+`swamp auth login` or legitimately provisioned `SWAMP_API_KEY` +
+`SWAMP_SIGNIN_TOKEN` required. No bypass or publication performed. After auth,
+create the local definition with `swamp behavior create @mickmister/fireactions/appliance my-appliance`,
+then `swamp behavior edit my-appliance` and copy the example's reviewed local
+`globalArguments` (vault expression, never literal secret). Validate with
+`swamp behavior validate my-appliance` and `swamp workflow validate fireactions-install-appliance`.
+Run only after approval: `swamp workflow run fireactions-install-appliance --input appliance=my-appliance`. Example definition uses schema version 1 and preserved
+public example ID. Customize it locally, not in the public source package.
 
-Independent bounded TypeScript checks (Deno 2.8.3 used here):
+## Connection and upstream reuse decision
 
-```sh
-deno check extensions/behaviors/fireactions/appliance.ts
-deno lint extensions/behaviors/fireactions
-deno test --allow-read --allow-write extensions/behaviors/fireactions/appliance_test.ts
-```
+Dependency installation is not a configured connection. The earlier nodeBehavior
+calls were removed: upstream defaults TLS verification off, does not provide safe
+inspection of the caller definition here, skips existing disk filenames and may
+delete uncertain created VMs. There is no remaining live upstream method use;
+therefore its dead public dependency was removed rather than implying integration.
+Existing personal upstream definitions/pins remain untouched for the legacy Mac.
+No pulled-cache import exists in the public package. The narrow internal REST
+transport is not exposed as an arbitrary request or shell behavior.
 
-Manifest paths are explicit, manifest-relative. Only appliance.ts and its static
-imports, the workflow, README and the two example files are allowed. Tests, site
-files, CA, vault definitions/keys, workspace markers, local state and disks are
-not entries. There are no imports outside this package.
+Configure `connection` in this package's definition, not an unrelated upstream
+node definition. `skipTlsVerify: false` is REQUIRED (missing/default true fails
+before any network operation). HTTPS URL has no credentials/query; public roots
+or syntactically validated supplied CA, plus curl hostname verification. Keep CA
+and token ID local; tokenSecret MUST use runtime vault resolution, e.g.
+`${{ vault.get(infra, PROXMOX_TOKEN_SECRET) }}`. Never pass credentials as method
+arguments. Transport uses a private temp directory and 0600 curl config; token
+never appears in curl argv, new data resources, returned errors or journal. Raw
+stderr/server error payloads are suppressed. Swamp's secured vault-run machinery
+must also be configured not to expose resolved globals in its own diagnostic logs.
 
-## Concrete missing extension strategy / ordered completion gates
+## Existing-network contract (not packet proof)
 
-1. Add reviewed read-only narrow APIs upstream for SDN zone/vnet/subnet/DHCP,
-   network pending/running config, effective privileges, storage and exact VMID
-   inventory/config. Validate existing isolated SDN with reviewed operator route,
-   restricted egress and DHCP lease proof first. A bridge alone supplies neither
-   DHCP nor NAT/isolation. No vmbr0 fallback. Do not touch global firewall policy.
-2. For managed network creation, add Swamp API behaviors for owned SDN resources,
-   digest-guarded changes and bounded apply tasks. Preflight Proxmox version and
-   DHCP backend (e.g. supported dnsmasq package), pools/IPAM and permissions.
-   **Host prerequisite installation is not automated**: stop before it; do not
-   embed root shell/SSH in API hooks. No subnet has been approved.
-3. Extend upstream storage with exact content matching and provenance/checksum
-   proof on rerun; fail on ambiguity/concurrent existing content. Current
-   `downloadImage` trusts a filename match and treats an override refusal as
-   success, so is not called. Stage exact immutable asset only after validation.
-4. Extend upstream VM creation with exact VMID, atomic owner/source/config marker,
-   no cloud-init dependency, explicit host CPU, fixed memory/balloon=0, SeaBIOS,
-   virtio root, agent, onboot=0 and one net0. Current `createFromImage` deletes on
-   partial failure and uses name lookup, so is not called. Rerun must compare
-   exact owner/release/config/disks; partial or conflicting state is a hard error,
-   never delete/recreate. Data disks are separate from growable OS root and are
-   outside this v1. Input sizing is required, examples are not recommendations.
-5. Reuse upstream start/readHostKey only behind exact identity guards. Add bounded
-   agent-file injection and narrow guest exec readiness methods upstream. Reject
-   symlink/untrusted parents; preserve root:root 0755/0644 key path; verify bytes,
-   operator and host fingerprints. Input is a public key, never a private key.
-6. Prove timer disabled, exact manual upgrade reference, boot-only operation,
-   restricted sudo, no runner/job ports and actual root free space/growth. SSH
-   positive/negative tests and isolated reachability require target acceptance.
-   A separate explicit update/reboot proof workflow is still missing; never
-   unconditionally reboot. No monitoring or drain is planned.
+No managed network creation is implemented. Existing simple SDN zone with dnsmasq
+DHCP, explicit subnet gateway/SNAT/ranges, active node bridge, available node SDN
+status and existing vnet firewall forward DROP plus operator-source ACCEPT are
+required. No arbitrary bridge or vmbr0 fallback, host hooks, global PVE firewall
+rewrite, SSH or hidden dnsmasq install. Read APIs check effective ACLs and reject
+pending SDN/VM changes. DHCP service installation/actual lease availability and
+operator reachability still require external acceptance; API config is not a live
+packet test.
 
-No create/rerun/task-timeout/agent-trust tests are claimed: those paths are not
-implemented. Fake tests only cover this planning surface and fail-closed blocker.
-Beta requires auth-enabled clean install/package, real adapter contract tests,
-independent review and license/namespace approval. RC requires disposable target
-network/agent/SSH and A→B boot-update/reboot/recovery proof. Stable requires
-repeatability, mismatch/partial failure recovery and supported-version evidence.
-No mocks constitute proof of real Proxmox, isolation, SSH or updates.
+Compute `network.revision` using exported canonical `digest()` of the exact
+snapshot `{vnet, zone, subnet, backend: zone.dhcp, pending: [], policy,
+policyOptions}` from the read APIs in `Installer.network()`. External reviewer
+approval includes that revision, reviewer identity, operator-route and isolation
+policy records; `policyRulesSha256` hashes actual rules. This approval is an
+explicit human trust input, NOT cryptographic proof that the reviewer ran tests.
+Any snapshot change stops before writes and needs renewed approval. Nothing in
+example/config.json approves a real subnet. Operator-selected network and public
+release identities are explicit parameters.
+
+## Release, lifecycle and guest contract
+
+Only independently reviewed prepared images are supported. Required digest-bound
+`release.buildRecord` must agree with immutable source revision/disk digest,
+update output, management0 and `fireactions-management0-v1`. A caller assertion
+cannot prove arbitrary bytes contain settings: build/review/signature verification
+is an external release acceptance responsibility. After boot the fixed-purpose
+helper independently reports its embedded update source/contract and checks NIC,
+service and disabled timer before key injection. Mismatches never install a key.
+
+Use `templates/appliance/flake.nix` via public template `appliance`; replace obvious
+placeholders and lock inputs. Both initial disk and remote `nixosConfigurations`
+use the SAME evaluated `host`; `preparedAppliance` requires explicit updateFlake
+(no default personal upstream), opens only management0 SSH. Generic `appliance`
+base stays closed/null. Publish reviewed disk SHA256, source revision and QCOW2
+virtual size with the wrapper evidence; request strictly larger OS disk. No image
+was built here. Existing site host retains its agreed prior update source.
+
+Installer reads network/ACL/owned-state first, hashes local bytes on EVERY call,
+uploads `content=import` with server SHA256, waits bounded task, creates exact VMID
+with owner/release/config marker in SAME POST. Existing staged artifacts always
+refused because this API cannot hash existing content; operator must investigate,
+not delete automatically. Partial create/resize failures are retained and STOP on
+rerun; only exact complete owned VMs resume. Never silently adopt by name.
+SeaBIOS, explicit pc-i440fx-9.2, net0 virtio (PCI slot18), host CPU/fixed RAM,
+balloon0/agent/onboot0/virtio root; imported and expanded storage sizes checked as
+separate byte-size observations. Guest root filesystem growth is a target gate.
+
+Bounded start/agent readiness, then fixed helper inspect/install, no arbitrary
+command inputs. Ed25519 public key wire format only, no options/comment/shell
+interpolation. Helper checks parents/file symlinks, root owner, modes; refuses
+replacing a different existing key. Readback fingerprint and SSH host key hash are
+checked. Guest-agent TLS path is the initial host-key trust channel, NOT an SSH
+connection proof. Sanitized result contains public fingerprints, owned marker,
+size evidence and pending target acceptance; never cert/token/raw exec output.
+Concurrent administrator mutation is not fully transactional: checks immediately
+precede writes, digest guards resize, PVE VMID allocation guards creation; human
+exclusive commissioning window is required.
+
+API contract checked against public Proxmox API viewer downloaded to
+`/tmp/fa-api.js`: import upload checksum, SDN vnet firewall, dnsmasq zone fields,
+repeated form `command` argv for agent exec, exec-status and UPID tasks. Intended
+PVE 9.x supporting i440fx-9.2/import upload/vnet forward firewall; older/absent
+endpoints fail closed. Real PVE version matrix, backend firewall effectiveness,
+DHCP, slot18, SSH negative tests, symlink/injection helper execution, root growth,
+A→B same-VM native boot update/manual reboot/key persistence remain target gates.
