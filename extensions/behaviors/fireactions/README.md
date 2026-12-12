@@ -120,8 +120,72 @@ refused because this API cannot hash existing content; operator must investigate
 not delete automatically. Partial create/resize failures are retained and STOP on
 rerun; only exact complete owned VMs resume. Never silently adopt by name.
 SeaBIOS, explicit pc-i440fx-9.2, net0 virtio (PCI slot18), host CPU/fixed RAM,
-balloon0/agent/onboot0/virtio root; imported and expanded storage sizes checked as
-separate byte-size observations. Guest root filesystem growth is a target gate.
+balloon0/agent/onboot0/virtio root, sockets=1/numa=0; imported and expanded
+storage sizes checked as separate byte-size observations. Guest root filesystem
+growth is a target gate. Resize supports the current PVE 9 string UPID only:
+null/error responses stop before start even if a resize actually occurred.
+
+### Creation receipt, recovery and supported configuration
+
+Use one stable Swamp model definition and protect/back up its data store. The
+`creation-receipt` resource is authoritative local trust state, NOT a signature or
+proof against a malicious PVE administrator/Swamp store writer. Never run two
+commissioners or permit concurrent administrator edits during commissioning.
+Before create, a durable `creating` intent is written and read back. After the
+successful create task only, two matching config/storage observations bind exact
+node/VMID/owner/release/plan, create UPID, root volid and generated MAC. The strict
+`bound` receipt is persisted/read back BEFORE resize/start/guest operations.
+Every later guard loads it independently; descriptions and volume-name patterns
+alone never authorize adoption. Even a matching marker without a receipt stops.
+
+`lifetime: infinite` prevents time expiry; `garbageCollection: 1` retains the
+latest version of this stable instance name (not a time-limited receipt). Older
+intent versions may be collected. Infinite lifetime is not immunity from explicit
+retention/deletion commands or datastore loss. Exempt these ownership records from
+operator retention sweeps. Backup the latest receipt with the model; manual
+deletion, model replacement or store loss requires explicit recovery.
+Creating intent, missing/malformed/mismatched receipt, failed persistence, absent
+recorded VM, partial resize or conflicting readback all stop without cleanup.
+No automatic retry/adopt/delete follows uncertain creation. Upload leftovers also
+remain. Previous pre-receipt runs have NO automatic migration: an operator must
+freeze commissioning, independently reconcile task logs, release/import lineage,
+actual volid/MAC/config and storage state, and explicitly restore a reviewed
+strict receipt through supported Swamp resource tooling. If lineage cannot be
+established, do not synthesize a receipt from the description/name. There is no
+installer adoption or receipt-forging method.
+
+Config is an allowlist, not an incomplete device denylist. Only desired fields,
+virtio0 and enumerated PVE 9 defaults/metadata pass. Disk accepts only file+size;
+net accepts only virtio MAC+bridge+firewall, key order independent, no duplicates.
+No extra USB/PCI/serial/parallel/audio/virtiofs/rng/NIC/disk/EFI/TPM/cloudinit,
+hooks, custom args or boot storage. Future options need an explicit contract
+review. API defaults accepted when explicitly emitted: acpi/allow-ksm/kvm/tablet/
+reboot=1; autostart/cpulimit/keephugepages/migrate_speed/protection/tdf/template/
+vcpus=0; hotplug=network,disk,usb (capability, not an attached device),
+migrate_downtime=0.1, scsihw=lsi (unused without SCSI disks), shares=1000,
+cpuunits=100 or 1024 (documented cgroup v2/v1 defaults). PVE-generated digest,
+creation-qemu/ctime meta, UUID-only smbios1 and vmgenid are accepted as metadata,
+not ownership evidence. Unknown metadata/options are deliberately unsupported.
+These defaults and generation fields come from the inspected PVE 9 qemu config
+GET/create schema; acceptance does not assert all backends emit them.
+
+### Effective ACL contract (PVE 9 API schema)
+
+Permissions are queried with `GET /access/permissions?path=<encoded exact path>`.
+Effective entries include inherited grants; presence grants on that path, and
+0/1/false/true indicates propagation only. Other shapes/values are refused.
+VM path requires VM.Audit plus Allocate, Config.Disk/Network/Options/CPU/Memory,
+PowerMgmt and GuestAgent.Unrestricted (also satisfies ping's Audit OR
+Unrestricted). Zone path requires SDN.Allocate for zone GET and SDN.Audit for
+node zone status; vnet path needs SDN.Use and SDN.Audit OR SDN.Allocate for
+vnet/subnet/firewall GET. Disk storage requires AllocateSpace (also satisfies
+content GET); import storage requires AllocateTemplate for upload,
+Datastore.Allocate for storage config GET, and Audit OR AllocateSpace for
+content GET. These are scoped grants, not global administrator rights.
+Node network GET permits authenticated users; polling tasks created by this
+same token needs no Sys.Audit (that privilege on /nodes/<node> is only needed
+for another owner's tasks). No node/global firewall endpoint is used. Actual API
+request authorization remains authoritative; malformed/error responses stop.
 
 Bounded start/agent readiness, then fixed helper inspect/install, no arbitrary
 command inputs. Ed25519 public key wire format only, no options/comment/shell

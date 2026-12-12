@@ -118,6 +118,72 @@ export interface Remote {
   ): Promise<any>;
   task(upid: unknown): Promise<void>;
 }
+const ReceiptIdentity = z.strictObject({
+  version: z.literal(1),
+  node: id,
+  vmid: z.number().int(),
+  owner: z.string().uuid(),
+  release: z.string().regex(/^[0-9a-f]{64}$/),
+  plan: z.string(),
+});
+export const CreationReceipt = z.discriminatedUnion("phase", [
+  ReceiptIdentity.extend({ phase: z.literal("creating") }),
+  ReceiptIdentity.extend({
+    phase: z.literal("bound"),
+    createTask: z.string().regex(/^UPID:[A-Za-z0-9:_-]+$/),
+    root: z.string().regex(/^[A-Za-z][A-Za-z0-9_-]*:[A-Za-z0-9/_.-]+$/),
+    mac: z.string().regex(/^(?:[A-F0-9]{2}:){5}[A-F0-9]{2}$/),
+  }),
+]);
+export interface ReceiptStore {
+  read(): Promise<unknown>;
+  write(value: z.infer<typeof CreationReceipt>): Promise<unknown>;
+}
+// Deliberately no in-memory fallback: production and reruns must use durable resources.
+const unavailableStore: ReceiptStore = {
+  read: () => Promise.resolve(null),
+  write: () =>
+    Promise.reject(new Error("Durable creation receipt unavailable")),
+};
+function object(v: any): v is Record<string, any> {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+// PVE property strings are key-addressed, not order-addressed. No duplicate/empty flags.
+function properties(value: unknown, primary: string): Record<string, string> {
+  if (typeof value !== "string") throw new Error("Invalid VM property string");
+  const result: Record<string, string> = Object.create(null);
+  for (const [i, part] of value.split(",").entries()) {
+    const at = part.indexOf("=");
+    const key = at < 0 && i === 0 ? primary : part.slice(0, at);
+    const val = at < 0 && i === 0 ? part : part.slice(at + 1);
+    if (!key || !val || (at < 0 && i !== 0) || Object.hasOwn(result, key)) {
+      throw new Error("Duplicate or malformed VM property");
+    }
+    result[key] = val;
+  }
+  return result;
+}
+// Explicit PVE 9 API defaults, not permission to add arbitrary configuration.
+const defaults: Record<string, string> = {
+  acpi: "1",
+  "allow-ksm": "1",
+  autostart: "0",
+  cpulimit: "0",
+  hotplug: "network,disk,usb",
+  keephugepages: "0",
+  kvm: "1",
+  numa: "0",
+  migrate_downtime: "0.1",
+  migrate_speed: "0",
+  protection: "0",
+  reboot: "1",
+  scsihw: "lsi",
+  shares: "1000",
+  tablet: "1",
+  tdf: "0",
+  template: "0",
+  vcpus: "0",
+};
 export class Installer {
   readonly c: Settings;
   readonly base: string;
@@ -126,6 +192,7 @@ export class Installer {
     input: unknown,
     readonly api: Remote,
     private sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)),
+    private receipts: ReceiptStore = unavailableStore,
   ) {
     this.c = settings(input);
     this.base = `/nodes/${this.c.connection.node}`;
@@ -144,7 +211,6 @@ export class Installer {
       zone,
       subnet,
       nodeZones,
-      permissions,
       policy,
       policyOptions,
     ] = await Promise.all([
@@ -155,7 +221,6 @@ export class Installer {
         `/cluster/sdn/vnets/${n.vnet}/subnets/${encodeURIComponent(n.subnet)}`,
       ),
       this.api.request("GET", `${this.base}/sdn/zones`),
-      this.api.request("GET", "/access/permissions"),
       this.api.request("GET", `/cluster/sdn/vnets/${n.vnet}/firewall/rules`),
       this.api.request("GET", `/cluster/sdn/vnets/${n.vnet}/firewall/options`),
     ]);
@@ -186,23 +251,60 @@ export class Installer {
         r.source === n.operatorCidr
       )
     ) throw new Error("Isolation/operator-route policy not present");
-    if (
-      !permissions || !permissions[`/vms/${this.c.vmid}`]?.["VM.Allocate"] ||
-      !permissions[`/sdn/zones/${n.zone}/${n.vnet}`]?.["SDN.Use"] ||
-      !permissions[`/storage/${this.c.diskStorage}`]
-        ?.["Datastore.AllocateSpace"] ||
-      !permissions[`/storage/${this.c.importStorage}`]
-        ?.["Datastore.AllocateTemplate"] ||
-      ![
-        "VM.Config.Disk",
-        "VM.Config.Network",
-        "VM.Config.Options",
-        "VM.Config.CPU",
-        "VM.Config.Memory",
-        "VM.PowerMgmt",
-        "VM.GuestAgent.Unrestricted",
-      ].every((p) => permissions[`/vms/${this.c.vmid}`]?.[p])
-    ) throw new Error("Required effective ACLs missing");
+    // Exact-path effective results include inherited grants. Values are propagation,
+    // NOT grant booleans: zero is a valid grant on this exact path.
+    const requirements: Array<[string, string[][]]> = [
+      [
+        `/vms/${this.c.vmid}`,
+        [
+          "VM.Allocate",
+          "VM.Audit",
+          "VM.Config.Disk",
+          "VM.Config.Network",
+          "VM.Config.Options",
+          "VM.Config.CPU",
+          "VM.Config.Memory",
+          "VM.PowerMgmt",
+          "VM.GuestAgent.Unrestricted",
+        ].map((p) => [p]),
+      ],
+      [`/sdn/zones/${n.zone}`, [["SDN.Allocate"], ["SDN.Audit"]]],
+      [`/sdn/zones/${n.zone}/${n.vnet}`, [["SDN.Use"], [
+        "SDN.Audit",
+        "SDN.Allocate",
+      ]]],
+      [`/storage/${this.c.diskStorage}`, [["Datastore.AllocateSpace"]]],
+      [`/storage/${this.c.importStorage}`, [["Datastore.AllocateTemplate"], [
+        "Datastore.Allocate",
+      ], [
+        "Datastore.Audit",
+        "Datastore.AllocateSpace",
+      ]]],
+    ];
+    for (const [path, groups] of requirements) {
+      const response = await this.api.request(
+        "GET",
+        `/access/permissions?path=${encodeURIComponent(path)}`,
+      );
+      if (
+        !object(response) ||
+        Object.entries(response).some(([k, grants]) =>
+          !k.startsWith("/") || !object(grants) ||
+          Object.values(grants).some((v) =>
+            v !== 0 && v !== 1 && v !== false && v !== true
+          )
+        )
+      ) {
+        throw new Error("Malformed effective ACL response");
+      }
+      const grants = response[path];
+      if (
+        !object(grants) ||
+        !groups.every((g) => g.some((p) => Object.hasOwn(grants, p)))
+      ) {
+        throw new Error("Required effective ACLs missing");
+      }
+    }
     if (
       digest({
         vnet: v,
@@ -235,6 +337,8 @@ export class Installer {
       machine: "pc-i440fx-9.2",
       cpu: "host",
       cores: c.cores,
+      sockets: 1,
+      numa: 0,
       memory: c.memoryMiB,
       balloon: 0,
       agent: "1",
@@ -244,7 +348,59 @@ export class Installer {
       ostype: "l26",
     };
   }
+  private receiptIdentity() {
+    return {
+      version: 1 as const,
+      node: this.c.connection.node,
+      vmid: this.c.vmid,
+      owner: this.c.owner,
+      release: this.c.release.sha256,
+      plan: this.marker,
+    };
+  }
+  private async receipt() {
+    const raw = await this.receipts.read();
+    if (raw === null) return null;
+    const parsed = CreationReceipt.safeParse(raw);
+    if (!parsed.success) {
+      throw new Error(
+        "Malformed creation receipt; manual reconciliation required",
+      );
+    }
+    const { phase: _phase, ...identity } = parsed.data;
+    for (const [k, v] of Object.entries(this.receiptIdentity())) {
+      if ((identity as any)[k] !== v) {
+        throw new Error(
+          "Creation receipt mismatch; manual reconciliation required",
+        );
+      }
+    }
+    if (parsed.data.phase !== "bound") {
+      throw new Error("Incomplete creation; manual reconciliation required");
+    }
+    return parsed.data;
+  }
   async current(expectedGiB = this.c.osDiskGiB): Promise<any | undefined> {
+    const receipt = await this.receipt();
+    const cfg = await this.inspectConfig(expectedGiB);
+    if (!cfg && receipt) {
+      throw new Error("Recorded VM missing; manual reconciliation required");
+    }
+    if (cfg) {
+      if (!receipt) {
+        throw new Error("No creation receipt; manual reconciliation required");
+      }
+      if (
+        properties(cfg.virtio0, "file").file !== receipt.root ||
+        properties(cfg.net0, "virtio").virtio.toUpperCase() !== receipt.mac
+      ) {
+        throw new Error("Created volume/NIC identity mismatch");
+      }
+    }
+    return cfg;
+  }
+  // Only install's successful create path can inspect an unbound VM. Never a resume bypass.
+  private async inspectConfig(expectedGiB: number): Promise<any | undefined> {
     const inventory = await this.api.request(
       "GET",
       "/cluster/resources?type=vm",
@@ -261,29 +417,52 @@ export class Installer {
       "GET",
       `${this.base}/qemu/${this.c.vmid}/config`,
     );
+    if (!object(config)) throw new Error("Malformed VM config");
     for (const [k, v] of Object.entries(this.desired())) {
       if (k === "net0") {
+        const net = properties(config[k], "virtio");
         if (
-          !new RegExp(
-            `^virtio=[A-Fa-f0-9:]{17},bridge=${this.c.network.vnet},firewall=1$`,
-          ).test(config[k])
-        ) throw new Error("Owned VM network mismatch");
+          !/^(?:[A-Fa-f0-9]{2}:){5}[A-Fa-f0-9]{2}$/.test(net.virtio) ||
+          net.bridge !== this.c.network.vnet || net.firewall !== "1" ||
+          Object.keys(net).some((key) =>
+            !["virtio", "bridge", "firewall"].includes(key)
+          )
+        ) {
+          throw new Error("Owned VM network mismatch");
+        }
       } else if (String(config[k]) !== String(v)) {
         throw new Error("VM ownership/configuration mismatch; no writes");
       }
     }
-    if (
-      Object.keys(config).some((k) =>
-        /^(net[1-9]|ide\d|sata\d|scsi\d|virtio[1-9]|unused\d|hostpci\d|hookscript|args|lock|pending)/
-          .test(k)
-      )
-    ) throw new Error("Unexpected/partial VM resources");
-    const disk = String(config.virtio0 || "");
+    for (const [key, value] of Object.entries(config)) {
+      if (Object.hasOwn(this.desired(), key) || key === "virtio0") continue;
+      if (Object.hasOwn(defaults, key) && String(value) === defaults[key]) {
+        continue;
+      }
+      if (key === "digest" && /^[0-9a-f]{40}$/.test(String(value))) continue;
+      if (
+        key === "meta" &&
+        /^creation-qemu=\d+(?:\.\d+){1,2},ctime=\d+$/.test(String(value))
+      ) continue;
+      if (key === "vmgenid" && z.string().uuid().safeParse(value).success) {
+        continue;
+      }
+      if (key === "smbios1" && /^uuid=[0-9a-f-]{36}$/i.test(String(value))) {
+        continue;
+      }
+      if (key === "cpuunits" && ["100", "1024"].includes(String(value))) {
+        continue;
+      }
+      throw new Error(
+        "Unexpected/partial VM resources or unsupported defaults",
+      );
+    }
+    const disk = properties(config.virtio0, "file");
     if (
       !new RegExp(
-        `^${this.c.diskStorage}:(?:${this.c.vmid}/)?vm-${this.c.vmid}-disk-[0-9]+(?:\\.(?:raw|qcow2))?(?:,|$)`,
-      ).test(disk) ||
-      !disk.split(",").includes(`size=${expectedGiB}G`)
+        `^${this.c.diskStorage}:(?:${this.c.vmid}/)?vm-${this.c.vmid}-disk-[0-9]+(?:\\.(?:raw|qcow2))?$`,
+      ).test(disk.file) || disk.size !== `${expectedGiB}G` ||
+      Object.keys(disk).some((key) => !["file", "size"].includes(key))
     ) {
       throw new Error(
         "Partial or mismatched OS disk; retained without cleanup",
@@ -293,7 +472,7 @@ export class Installer {
       "GET",
       `${this.base}/storage/${this.c.diskStorage}/content?vmid=${this.c.vmid}`,
     );
-    const volid = disk.split(",")[0];
+    const volid = disk.file;
     if (
       !volumes.some((v: any) =>
         v.volid === volid && Number(v.size) === expectedGiB * 1024 ** 3
@@ -334,6 +513,8 @@ export class Installer {
       storageConfig.type !== "dir" ||
       !String(storageConfig.content).split(",").includes("import")
     ) throw new Error("Storage lacks checksum import-upload support");
+    await this.network();
+    if (await this.current()) throw new Error("VMID appeared before upload");
     await this.api.task(
       await this.api.request(
         "POST",
@@ -358,24 +539,57 @@ export class Installer {
       if (await this.current()) {
         throw new Error("VMID appeared during staging; no adoption");
       }
-      await this.api.task(
-        await this.api.request("POST", `${this.base}/qemu`, {
-          vmid: this.c.vmid,
-          ...this.desired(),
-          virtio0: `${this.c.diskStorage}:0,import-from=${staged}`,
-        }),
+      // Durable intent prevents silent retry after uncertain POST/task/process failure.
+      const intent = { ...this.receiptIdentity(), phase: "creating" as const };
+      await this.receipts.write(intent);
+      if (digest(await this.receipts.read()) !== digest(intent)) {
+        throw new Error("Creation intent persistence failed; no create");
+      }
+      await this.network();
+      const beforeCreate = await this.api.request(
+        "GET",
+        "/cluster/resources?type=vm",
       );
-      // The initial request carries owner/release/config, not a later tag write.
-      // Inspect exact imported size before expansion; partial states stop on rerun.
-      const cfg = await this.current(this.c.release.virtualSizeGiB);
-      if (!cfg) throw new Error("Imported VM missing");
       if (
-        cfg.description !== this.marker ||
-        !new RegExp(
-          `^${this.c.diskStorage}:(?:${this.c.vmid}/)?vm-${this.c.vmid}-disk-[0-9]+(?:\\.(?:raw|qcow2))?(?:,|$)`,
-        ).test(String(cfg.virtio0)) ||
-        !String(cfg.virtio0).includes(`size=${this.c.release.virtualSizeGiB}G`)
-      ) throw new Error("Imported disk/owner mismatch; state retained");
+        !Array.isArray(beforeCreate) ||
+        beforeCreate.some((v: any) => Number(v.vmid) === this.c.vmid)
+      ) {
+        throw new Error(
+          "VMID appeared before creation; manual reconciliation required",
+        );
+      }
+      // Exclusive commissioning is mandatory: PVE has no atomic create+volume receipt API.
+      const createTask = await this.api.request("POST", `${this.base}/qemu`, {
+        vmid: this.c.vmid,
+        ...this.desired(),
+        virtio0: `${this.c.diskStorage}:0,import-from=${staged}`,
+      });
+      await this.api.task(createTask);
+      const cfg = structuredClone(
+        await this.inspectConfig(this.c.release.virtualSizeGiB),
+      );
+      if (!cfg) {
+        throw new Error("Imported VM missing; manual reconciliation required");
+      }
+      const bound = CreationReceipt.parse({
+        ...this.receiptIdentity(),
+        phase: "bound",
+        createTask,
+        root: properties(cfg.virtio0, "file").file,
+        mac: properties(cfg.net0, "virtio").virtio.toUpperCase(),
+      });
+      // Separate readback must match BEFORE persisting: never bind one observation
+      // and resize/start another. Still not safe against concurrent privileged actors.
+      if (
+        digest(await this.inspectConfig(this.c.release.virtualSizeGiB)) !==
+          digest(cfg)
+      ) {
+        throw new Error("VM changed during creation binding; state retained");
+      }
+      await this.receipts.write(bound);
+      if (digest(await this.receipts.read()) !== digest(bound)) {
+        throw new Error("Creation receipt persistence failed; state retained");
+      }
       await this.network();
       const fresh = await this.current(this.c.release.virtualSizeGiB);
       if (
@@ -412,8 +626,8 @@ export class Installer {
     }
     let ready = false;
     for (let i = 0; i < 60; i++) {
+      await this.guard();
       try {
-        await this.guard();
         await this.api.request(
           "POST",
           `${this.base}/qemu/${this.c.vmid}/agent/ping`,
@@ -474,6 +688,7 @@ export class Installer {
   }
   async guest(action: "inspect" | "install", key?: string): Promise<any> {
     // Only the packaged fixed-purpose helper; no caller command/shell inputs.
+    await this.guard();
     const task = await this.api.request(
       "POST",
       `${this.base}/qemu/${this.c.vmid}/agent/exec`,
@@ -510,17 +725,31 @@ export class Installer {
 }
 interface Context {
   globalArgs: unknown;
+  readResource: (name: string) => Promise<Record<string, unknown> | null>;
   writeResource: (
     spec: string,
     name: string,
     data: unknown,
   ) => Promise<unknown>;
 }
+function receiptStore(ctx: Context): ReceiptStore {
+  return {
+    read: () => ctx.readResource("creation-receipt"),
+    write: (value) => ctx.writeResource("creation", "creation-receipt", value),
+  };
+}
 export const behavior = {
   type: "@mickmister/fireactions/appliance",
-  version: "2026.12.12.2",
+  version: "2026.12.12.3",
   globalArguments: Config,
   resources: {
+    creation: {
+      description:
+        "Durable creation intent and exact imported-volume binding; manual recovery only",
+      schema: CreationReceipt,
+      lifetime: "infinite",
+      garbageCollection: 1,
+    },
     appliance: {
       description: "Sanitized commissioning record, not target acceptance",
       schema: z.strictObject({
@@ -547,7 +776,12 @@ export const behavior = {
       arguments: z.strictObject({}),
       execute: async (_args: Record<string, never>, ctx: Context) => {
         const c = settings(ctx.globalArgs);
-        const i = new Installer(c, new Api(c.connection));
+        const i = new Installer(
+          c,
+          new Api(c.connection),
+          undefined,
+          receiptStore(ctx),
+        );
         await i.network();
         await verifyDisk(c.release);
         await i.current();
@@ -560,7 +794,12 @@ export const behavior = {
       arguments: z.strictObject({}),
       execute: async (_args: Record<string, never>, ctx: Context) => {
         const c = settings(ctx.globalArgs);
-        const result = await new Installer(c, new Api(c.connection)).install();
+        const result = await new Installer(
+          c,
+          new Api(c.connection),
+          undefined,
+          receiptStore(ctx),
+        ).install();
         return {
           dataHandles: [
             await ctx.writeResource(
