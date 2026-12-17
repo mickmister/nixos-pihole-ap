@@ -1,0 +1,29 @@
+id: 7dc18077-06b3-44e1-94d8-f469c123d93b
+name: fireactions-install-appliance
+version: 1
+description: 'Existing isolated SDN only. Inspect before checksum staging and exact-owned commissioning; no delete/reboot.'
+inputs:
+  properties:
+    appliance:
+      type: string
+      description: Name of a configured fireactions appliance definition
+  required: [appliance]
+jobs:
+  - name: prerequisites
+    steps:
+      - name: inspect
+        task:
+          type: behavior
+          behavior: ${{ inputs.appliance }}
+          methodName: inspect
+  - name: commissioning
+    dependsOn:
+      - job: prerequisites
+        condition:
+          type: succeeded
+    steps:
+      - name: install
+        task:
+          type: behavior
+          behavior: ${{ inputs.appliance }}
+          methodName: install

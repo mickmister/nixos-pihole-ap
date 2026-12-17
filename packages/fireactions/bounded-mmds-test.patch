@@ -1,0 +1,19 @@
+--- a/agent/mmds/client_test.go
++++ b/agent/mmds/client_test.go
+@@ -5,6 +5,7 @@
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/stretchr/testify/assert"
+ )
+@@ -15,7 +16,7 @@
+ }
+ 
+ func TestClient_GetMetadata_Failure(t *testing.T) {
+-	client := NewClient()
++	client := NewClient(WithHTTPClient(&http.Client{Timeout: 100 * time.Millisecond}))
+ 	_, err := client.GetMetadata(context.Background(), "/")
+ 	assert.Error(t, err)
+ }

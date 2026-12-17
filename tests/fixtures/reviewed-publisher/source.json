@@ -1,0 +1,27 @@
+{
+  "repository": "https://github.com/mickmister/gh-agentic-workflows.git",
+  "base_commit": "de1e89a97880183d10c09fc616c8b6bb38a80abe",
+  "files": {
+    ".github/scripts/private-observability.py": {
+      "sha256": "7733b90aa034bab813b83c140d8e16fac76ac40da1c8a6463f9513c052b942f8",
+      "base_sha256": "d49d8024cc47687ecb51729cb824eb28a14ab02a1e205399d14bd08e8bc4c39b",
+      "base_present": true
+    },
+    ".github/scripts/project-cache.py": {
+      "sha256": "bd479e592bc5813c9641da220fcb37d379875bc41e181aa49fe104925d982f12",
+      "base_sha256": "bd479e592bc5813c9641da220fcb37d379875bc41e181aa49fe104925d982f12",
+      "base_present": true
+    },
+    ".github/scripts/fireactions-evidence-upload.py": {
+      "sha256": "959a353b16854294c933f20eb0c31713d2852938813b4466954deba44eaf010d",
+      "base_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "base_present": false
+    },
+    ".github/actions/private-observability/run.cjs": {
+      "sha256": "adcd32f0a4babdb6dbbc5dcb6c3cfba2059760c53167581d09a2e0b47beb7808",
+      "base_sha256": "d1fdb34981fdb91eac86f8d2b06a299a6644ec461a3f1f8c9965182fa2b3dfb1",
+      "base_present": true
+    }
+  },
+  "patch_sha256": "36575e054915f085a475a7d5322eaabfabf8da930ecd82ed11a6ccd53b1d86fd"
+}

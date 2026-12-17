@@ -1,0 +1,579 @@
+diff --git a/docs/reference/configuration.md b/docs/reference/configuration.md
+index 3a9b21a..fccd746 100644
+--- a/docs/reference/configuration.md
++++ b/docs/reference/configuration.md
+@@ -4,6 +4,54 @@ Fireactions is configured using a YAML file. The default configuration file is l
+ 
+ You can also specify a custom configuration file using the `--config` flag when starting the Fireactions server.
+ 
++## Runner registration scope
++
++Each pool's `runner` must specify **exactly one** of `organization` (existing
++organization-wide runners) or `repository` (`owner/repo`, for personal or
++organization-owned repositories). Values are used as written: URLs, whitespace,
++empty path components and additional path segments are rejected.
++
++For a repository pool, replace `organization` in the example below with:
++
++```yaml
++runner:
++  name: repository-runner
++  repository: mickmister/gh-agentic-workflows
++  group_id: 1
++  image: ghcr.io/hostinger/fireactions/runner:ubuntu-20.04-x64-2.310.2
++  image_pull_policy: IfNotPresent
++  labels: [self-hosted, fireactions]
++```
++
++`group_id` is explicitly required and must be a positive integer for **both**
++scopes. GitHub's repository JIT API also requires a runner group ID. `1` is an
++example, not a universal default: verify that the ID is valid and accessible for
++the target installation. Fireactions neither infers nor defaults this value.
++
++Install the GitHub App on the account owning the target and grant access to the
++target repository. Repository registration and deletion require the App's
++**repository Administration: write** permission. Organization scope continues to
++use the App's organization self-hosted runner permissions. The App private key
++stays on the runtime manager; do not put it in guest metadata or runner images.
++Only the short-lived JIT configuration is delivered to the guest. No PAT mode is
++used.
++
++Registration, installation discovery and deletion use the selected scope. A
++failed guest startup triggers best-effort registration cleanup; normal VM exit
++also removes the runner. A deletion 404 is treated as already removed (GitHub can
++also mask inaccessible resources as 404); permission errors such as 403 and
++transport failures are reported, not suppressed. Cleanup has a bounded timeout
++and no persistent retry/reconciliation after manager crashes or API outages.
++
++For backward compatibility, Prometheus label names and the RPC `organization`
++field/CLI Organization column are unchanged. Their values remain the organization
++name for org pools and are `repo:owner/repo` for repository pools. This deliberate
++encoding keeps repository targets distinguishable without changing the public
++metric or protobuf schema; consumers should not assume every value is an org
++name.
++
++## Full organization example
++
+ Example configuration file with all available options:
+ 
+ ```yaml
+@@ -102,14 +150,14 @@ pools:
+     # Required: true
+     image_pull_policy: IfNotPresent
+     #
+-    # GitHub runner group ID. 1 is the default group.
++    # GitHub runner group ID. Must be positive; verify access for this target.
+     #
+     # Required: true
+     group_id: 1
+     #
+-    # Organization name.
++    # Organization name. Mutually exclusive with repository: owner/repo.
+     #
+-    # Required: true
++    # Required: exactly one of organization or repository
+     #
+     organization: hostinger
+     #
+diff --git a/server/config.go b/server/config.go
+index ce5b4c9..e27c3b3 100644
+--- a/server/config.go
++++ b/server/config.go
+@@ -39,15 +39,6 @@ type GitHubConfig struct {
+ 	AppID         int64  `yaml:"app_id" validate:"required"`
+ }
+ 
+-type RunnerConfig struct {
+-	Name            string   `yaml:"name" validate:"required"`
+-	ImagePullPolicy string   `yaml:"image_pull_policy" validate:"required,oneof=Always Never IfNotPresent"`
+-	Image           string   `yaml:"image" validate:"required"`
+-	Organization    string   `yaml:"organization" validate:"required"`
+-	GroupID         int64    `yaml:"group_id" validate:"required"`
+-	Labels          []string `yaml:"labels" validate:"required"`
+-}
+-
+ type FirecrackerConfig struct {
+ 	BinaryPath       string                             `yaml:"binary_path" `
+ 	KernelImagePath  string                             `yaml:"kernel_image_path"`
+@@ -167,5 +158,12 @@ func (c *Config) Load() error {
+ 
+ // Validate validates the configuration.
+ func (c *Config) Validate() error {
+-	return validator.New().Struct(c)
++	v := validator.New()
++	v.RegisterStructValidation(func(sl validator.StructLevel) {
++		runner := sl.Current().Interface().(RunnerConfig)
++		if _, err := runner.target(); err != nil {
++			sl.ReportError(runner.TargetLabel(), "Organization", "organization", "runner_target", err.Error())
++		}
++	}, RunnerConfig{})
++	return v.Struct(c)
+ }
+diff --git a/server/config_test.go b/server/config_test.go
+index 54c3734..dcc5ddf 100644
+--- a/server/config_test.go
++++ b/server/config_test.go
+@@ -4,11 +4,70 @@ import (
+ 	"testing"
+ 	"time"
+ 
++	"github.com/stretchr/testify/require"
++	"gopkg.in/yaml.v3"
++
+ 	"github.com/firecracker-microvm/firecracker-go-sdk"
+ 	"github.com/firecracker-microvm/firecracker-go-sdk/client/models"
+ 	"github.com/stretchr/testify/assert"
+ )
+ 
++func TestRunnerTargets(t *testing.T) {
++	for _, tc := range []struct {
++		name, organization, repository string
++		group                          int64
++		valid                          bool
++	}{
++		{"organization", "hostinger", "", 1, true},
++		{"repository", "", "mickmister/gh-agentic-workflows", 1, true},
++		{"punctuation", "", "alice/._-project", 7, true},
++		{"neither", "", "", 1, false},
++		{"both", "hostinger", "alice/project", 1, false},
++		{"missing group", "", "alice/project", 0, false},
++		{"negative group", "hostinger", "", -1, false},
++		{"url", "", "https://github.com/alice/project", 1, false},
++		{"spaces", "", " alice/project", 1, false},
++		{"org spaces", " hostinger", "", 1, false},
++		{"empty owner", "", "/project", 1, false},
++		{"empty repo", "", "alice/", 1, false},
++		{"extra segment", "", "alice/project/extra", 1, false},
++		{"no slash", "", "project", 1, false},
++		{"bad owner", "", "-alice/project", 1, false},
++		{"bad repo", "", "alice/project?foo", 1, false},
++		{"dot repo", "", "alice/..", 1, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			config, err := NewConfig("testdata/config1.yaml")
++			require.NoError(t, err)
++			runner := config.Pools[0].Runner
++			runner.Organization, runner.Repository, runner.GroupID = tc.organization, tc.repository, tc.group
++			if tc.valid {
++				assert.NoError(t, config.Validate())
++			} else {
++				assert.Error(t, config.Validate())
++			}
++		})
++	}
++}
++
++func TestRepositoryYAML(t *testing.T) {
++	config, err := NewConfig("testdata/config1.yaml")
++	require.NoError(t, err)
++	// Decode a complete repository runner block through the production YAML tags.
++	err = yaml.Unmarshal([]byte(`name: repo-runner
++repository: mickmister/gh-agentic-workflows
++group_id: 1
++image: example/runner:test
++image_pull_policy: IfNotPresent
++labels: [self-hosted]
++`), config.Pools[0].Runner)
++	require.NoError(t, err)
++	// yaml.Unmarshal into an existing object preserves absent fields.
++	config.Pools[0].Runner.Organization = ""
++	require.NoError(t, config.Validate())
++	assert.Equal(t, "mickmister/gh-agentic-workflows", config.Pools[0].Runner.Repository)
++}
++
+ func TestDefaultConfig(t *testing.T) {
+ 	config := DefaultConfig()
+ 
+diff --git a/server/convert.go b/server/convert.go
+index 7217f14..9fc77ae 100644
+--- a/server/convert.go
++++ b/server/convert.go
+@@ -19,7 +19,7 @@ func convertPoolToProto(ctx context.Context, pool *Pool) *serverv1.Pool {
+ 
+ 	return &serverv1.Pool{
+ 		Name:            pool.config.Name,
+-		Organization:    pool.config.Runner.Organization,
++		Organization:    pool.config.Runner.TargetLabel(),
+ 		Replicas:        int32(pool.GetReplicas()),
+ 		CurrentReplicas: int32(pool.GetCurrentSize()),
+ 		DesiredReplicas: int32(pool.GetReplicas()),
+diff --git a/server/convert_test.go b/server/convert_test.go
+index abb4e43..08c0631 100644
+--- a/server/convert_test.go
++++ b/server/convert_test.go
+@@ -1 +1,21 @@
+ package server
++
++import (
++	"context"
++	"sync"
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++)
++
++func TestConvertPoolTarget(t *testing.T) {
++	for _, runner := range []*RunnerConfig{
++		{Organization: "acme", GroupID: 1},
++		{Repository: "alice/project", GroupID: 7},
++	} {
++		pool := &Pool{config: &PoolConfig{Name: "test", Runner: runner}, machinesMu: &sync.Mutex{}}
++		converted := convertPoolToProto(context.Background(), pool)
++		assert.Equal(t, runner.TargetLabel(), converted.Organization)
++		assert.Equal(t, runner.GroupID, converted.GroupId)
++	}
++}
+diff --git a/server/pool.go b/server/pool.go
+index fb68196..92a97ad 100644
+--- a/server/pool.go
++++ b/server/pool.go
+@@ -117,9 +117,9 @@ func NewPool(logger *zerolog.Logger, config *PoolConfig, github *github.Client,
+ 	}
+ 
+ 	metricPoolRunnersCurrent.
+-		WithLabelValues(p.config.Name, p.config.Runner.Organization).Set(float64(p.GetCurrentSize()))
++		WithLabelValues(p.config.Name, p.config.Runner.TargetLabel()).Set(float64(p.GetCurrentSize()))
+ 	metricPoolRunnersDesired.
+-		WithLabelValues(p.config.Name, p.config.Runner.Organization).Set(float64(p.config.Replicas))
++		WithLabelValues(p.config.Name, p.config.Runner.TargetLabel()).Set(float64(p.config.Replicas))
+ 	metricPoolStatus.
+ 		WithLabelValues(p.config.Name).Set(1)
+ 
+@@ -160,11 +160,11 @@ func (p *Pool) Run() {
+ 		pendingDeletes := int(p.pendingDeletes.Load())
+ 		netPending := pendingCreates - pendingDeletes
+ 		metricPoolRunnersCurrent.
+-			WithLabelValues(p.config.Name, p.config.Runner.Organization).Set(float64(curSize))
++			WithLabelValues(p.config.Name, p.config.Runner.TargetLabel()).Set(float64(curSize))
+ 		metricPoolRunnersDesired.
+-			WithLabelValues(p.config.Name, p.config.Runner.Organization).Set(float64(desiredReplicas))
++			WithLabelValues(p.config.Name, p.config.Runner.TargetLabel()).Set(float64(desiredReplicas))
+ 		metricPoolRunnersPending.
+-			WithLabelValues(p.config.Name, p.config.Runner.Organization).Set(float64(netPending))
++			WithLabelValues(p.config.Name, p.config.Runner.TargetLabel()).Set(float64(netPending))
+ 
+ 		if !p.isActive {
+ 			p.logger.Debug().Msgf("Pool %s is paused, skipping scaling", p.config.Name)
+@@ -293,14 +293,14 @@ func (p *Pool) scaleUp(ctx context.Context, count, desiredReplicas, curSize, pen
+ 
+ 			start := time.Now()
+ 			if err := p.createMachine(ctx); err != nil {
+-				metricScaleOperations.WithLabelValues(p.config.Name, p.config.Runner.Organization, "up", "failure").Inc()
++				metricScaleOperations.WithLabelValues(p.config.Name, p.config.Runner.TargetLabel(), "up", "failure").Inc()
+ 				p.logger.Error().Err(err).Msg("Failed to create machine")
+ 				return
+ 			}
+ 
+ 			duration := time.Since(start).Seconds()
+-			metricScaleOperations.WithLabelValues(p.config.Name, p.config.Runner.Organization, "up", "success").Inc()
+-			metricScaleDuration.WithLabelValues(p.config.Name, p.config.Runner.Organization, "up").Observe(duration)
++			metricScaleOperations.WithLabelValues(p.config.Name, p.config.Runner.TargetLabel(), "up", "success").Inc()
++			metricScaleDuration.WithLabelValues(p.config.Name, p.config.Runner.TargetLabel(), "up").Observe(duration)
+ 		}()
+ 	}
+ }
+@@ -327,14 +327,14 @@ func (p *Pool) scaleDown(ctx context.Context, count, desiredReplicas, curSize, p
+ 
+ 			start := time.Now()
+ 			if err := p.deleteMachine(ctx); err != nil {
+-				metricScaleOperations.WithLabelValues(p.config.Name, p.config.Runner.Organization, "down", "failure").Inc()
++				metricScaleOperations.WithLabelValues(p.config.Name, p.config.Runner.TargetLabel(), "down", "failure").Inc()
+ 				p.logger.Error().Err(err).Msg("Failed to delete machine")
+ 				return
+ 			}
+ 
+ 			duration := time.Since(start).Seconds()
+-			metricScaleOperations.WithLabelValues(p.config.Name, p.config.Runner.Organization, "down", "success").Inc()
+-			metricScaleDuration.WithLabelValues(p.config.Name, p.config.Runner.Organization, "down").Observe(duration)
++			metricScaleOperations.WithLabelValues(p.config.Name, p.config.Runner.TargetLabel(), "down", "success").Inc()
++			metricScaleDuration.WithLabelValues(p.config.Name, p.config.Runner.TargetLabel(), "down").Observe(duration)
+ 		}()
+ 	}
+ }
+@@ -516,9 +516,13 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 		return fmt.Errorf("firecracker: creating machine: %w", err)
+ 	}
+ 
++	target, err := p.config.Runner.target()
++	if err != nil {
++		return err
++	}
+ 	installationID := p.installationID.Load()
+ 	if installationID == 0 {
+-		installation, _, err := p.github.Apps.FindOrganizationInstallation(ctx, p.config.Runner.Organization)
++		installation, err := target.installation(ctx, p.github.Client)
+ 		if err != nil {
+ 			return fmt.Errorf("github: %w", err)
+ 		}
+@@ -528,7 +532,7 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 	}
+ 
+ 	client := p.github.Installation(installationID)
+-	jitConfig, _, err := client.Actions.GenerateOrgJITConfig(ctx, p.config.Runner.Organization, &githubv63.GenerateJITConfigRequest{
++	jitConfig, err := target.jit(ctx, client, &githubv63.GenerateJITConfigRequest{
+ 		Name:          runnerName,
+ 		RunnerGroupID: p.config.Runner.GroupID,
+ 		Labels:        p.config.Runner.Labels,
+@@ -548,7 +552,9 @@ func (p *Pool) createMachine(ctx context.Context) error {
+ 	fcMachine.Handlers.FcInit = fcMachine.Handlers.FcInit.Append(firecracker.NewSetMetadataHandler(metadata))
+ 
+ 	vmmCtx, vmmCancel := context.WithCancel(p.ctx)
+-	if err := fcMachine.Start(vmmCtx); err != nil {
++	if err := startRegisteredRunner(func() error { return fcMachine.Start(vmmCtx) }, func() {
++		p.deleteGitHubRunner(runnerName, jitConfig.GetRunner().GetID())
++	}); err != nil {
+ 		vmmCancel()
+ 		return fmt.Errorf("firecracker: starting machine: %w", err)
+ 	}
+@@ -733,7 +739,10 @@ func (p *Pool) deleteGitHubRunner(runnerName string, runnerID int64) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+ 	defer cancel()
+ 
+-	_, err := client.Actions.RemoveOrganizationRunner(ctx, p.config.Runner.Organization, runnerID)
++	target, err := p.config.Runner.target()
++	if err == nil {
++		err = target.remove(ctx, client, runnerID)
++	}
+ 	if err != nil {
+ 		p.logger.Error().Err(err).Msgf("Failed to delete GitHub runner %s (ID: %d)", runnerName, runnerID)
+ 		return
+diff --git a/server/rpc.go b/server/rpc.go
+index 6b7fee1..7df90da 100644
+--- a/server/rpc.go
++++ b/server/rpc.go
+@@ -51,7 +51,7 @@ func (s *Server) ScalePool(ctx context.Context, req *serverv1.ScalePoolRequest)
+ 		return nil, status.Errorf(codes.NotFound, "pool not found: %v", err)
+ 	}
+ 
+-	metricPoolScaleRequests.WithLabelValues(req.Name, pool.config.Runner.Organization).Inc()
++	metricPoolScaleRequests.WithLabelValues(req.Name, pool.config.Runner.TargetLabel()).Inc()
+ 
+ 	// Update the pool config with the new replicas value
+ 	// The Run() loop will handle the actual scaling
+diff --git a/server/runner_target.go b/server/runner_target.go
+new file mode 100644
+index 0000000..7f48e61
+--- /dev/null
++++ b/server/runner_target.go
+@@ -0,0 +1,101 @@
++package server
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"regexp"
++	"strings"
++
++	"github.com/google/go-github/v63/github"
++)
++
++type RunnerConfig struct {
++	Name            string   `yaml:"name" validate:"required"`
++	ImagePullPolicy string   `yaml:"image_pull_policy" validate:"required,oneof=Always Never IfNotPresent"`
++	Image           string   `yaml:"image" validate:"required"`
++	Organization    string   `yaml:"organization"`
++	Repository      string   `yaml:"repository"`
++	GroupID         int64    `yaml:"group_id" validate:"gt=0"`
++	Labels          []string `yaml:"labels" validate:"required"`
++}
++
++var ownerName = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$`)
++var repositoryName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,100}$`)
++
++// runnerTarget is resolved once per operation from the pool's fixed configuration.
++type runnerTarget struct{ owner, repo string }
++
++func (c *RunnerConfig) target() (runnerTarget, error) {
++	if (c.Organization == "") == (c.Repository == "") {
++		return runnerTarget{}, fmt.Errorf("exactly one of runner.organization or runner.repository is required")
++	}
++	if c.Organization != "" {
++		if !ownerName.MatchString(c.Organization) {
++			return runnerTarget{}, fmt.Errorf("invalid runner.organization")
++		}
++		return runnerTarget{owner: c.Organization}, nil
++	}
++	parts := strings.Split(c.Repository, "/")
++	if len(parts) != 2 || !ownerName.MatchString(parts[0]) || !repositoryName.MatchString(parts[1]) || parts[1] == "." || parts[1] == ".." {
++		return runnerTarget{}, fmt.Errorf("runner.repository must be owner/repo with valid GitHub names")
++	}
++	return runnerTarget{owner: parts[0], repo: parts[1]}, nil
++}
++
++// TargetLabel preserves org values and encodes repository scope unambiguously in
++// legacy organization metric labels and RPC/display fields (without schema changes).
++func (c *RunnerConfig) TargetLabel() string {
++	if c.Repository != "" {
++		return "repo:" + c.Repository
++	}
++	return c.Organization
++}
++
++func (t runnerTarget) installation(ctx context.Context, client *github.Client) (*github.Installation, error) {
++	var installation *github.Installation
++	var err error
++	if t.repo != "" {
++		installation, _, err = client.Apps.FindRepositoryInstallation(ctx, t.owner, t.repo)
++	} else {
++		installation, _, err = client.Apps.FindOrganizationInstallation(ctx, t.owner)
++	}
++	return installation, err
++}
++
++func (t runnerTarget) jit(ctx context.Context, client *github.Client, request *github.GenerateJITConfigRequest) (*github.JITRunnerConfig, error) {
++	var config *github.JITRunnerConfig
++	var err error
++	if t.repo != "" {
++		config, _, err = client.Actions.GenerateRepoJITConfig(ctx, t.owner, t.repo, request)
++	} else {
++		config, _, err = client.Actions.GenerateOrgJITConfig(ctx, t.owner, request)
++	}
++	return config, err
++}
++
++func (t runnerTarget) remove(ctx context.Context, client *github.Client, id int64) error {
++	var err error
++	if t.repo != "" {
++		_, err = client.Actions.RemoveRunner(ctx, t.owner, t.repo, id)
++	} else {
++		_, err = client.Actions.RemoveOrganizationRunner(ctx, t.owner, id)
++	}
++	// GitHub may return 404 after an ephemeral runner has already removed itself.
++	var response *github.ErrorResponse
++	if errors.As(err, &response) && response.Response != nil && response.Response.StatusCode == http.StatusNotFound {
++		return nil
++	}
++	return err
++}
++
++// startRegisteredRunner transfers cleanup responsibility only after startup succeeds.
++// The caller's normal exit cleanup owns the registration after a successful start.
++func startRegisteredRunner(start func() error, cleanup func()) error {
++	if err := start(); err != nil {
++		cleanup()
++		return err
++	}
++	return nil
++}
+diff --git a/server/runner_target_test.go b/server/runner_target_test.go
+new file mode 100644
+index 0000000..3a2bbac
+--- /dev/null
++++ b/server/runner_target_test.go
+@@ -0,0 +1,114 @@
++package server
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"testing"
++
++	"github.com/google/go-github/v63/github"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestRunnerTargetHTTP(t *testing.T) {
++	// Two repositories belonging to the same owner deliberately have different
++	// installations. Each lookup must retain the complete target path.
++	for _, scope := range []struct {
++		org, repo, installationPath, actionsPath string
++		id                                       int64
++	}{
++		{"acme", "", "/orgs/acme/installation", "/orgs/acme/actions/runners", 11},
++		{"", "alice/project", "/repos/alice/project/installation", "/repos/alice/project/actions/runners", 22},
++		{"", "alice/other._-", "/repos/alice/other._-/installation", "/repos/alice/other._-/actions/runners", 33},
++	} {
++		t.Run(scope.installationPath, func(t *testing.T) {
++			calls := 0
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				calls++
++				w.Header().Set("Content-Type", "application/json")
++				switch calls {
++				case 1:
++					assert.Equal(t, "GET", r.Method)
++					assert.Equal(t, scope.installationPath, r.URL.Path)
++					fmt.Fprintf(w, `{"id":%d}`, scope.id)
++				case 2:
++					assert.Equal(t, "POST", r.Method)
++					assert.Equal(t, scope.actionsPath+"/generate-jitconfig", r.URL.Path)
++					var body map[string]interface{}
++					require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
++					assert.Equal(t, map[string]interface{}{"name": "test-runner", "runner_group_id": float64(7), "labels": []interface{}{"self-hosted", "test"}}, body)
++					fmt.Fprint(w, `{"runner":{"id":42,"name":"test-runner"},"encoded_jit_config":"test-only"}`)
++				case 3:
++					assert.Equal(t, "DELETE", r.Method)
++					assert.Equal(t, scope.actionsPath+"/42", r.URL.Path)
++					w.WriteHeader(http.StatusNoContent)
++				default:
++					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
++				}
++			}))
++			defer server.Close()
++			client := github.NewClient(server.Client())
++			client.BaseURL, _ = url.Parse(server.URL + "/")
++			target, err := (&RunnerConfig{Organization: scope.org, Repository: scope.repo}).target()
++			require.NoError(t, err)
++			installation, err := target.installation(context.Background(), client)
++			require.NoError(t, err)
++			assert.Equal(t, scope.id, installation.GetID())
++			jit, err := target.jit(context.Background(), client, &github.GenerateJITConfigRequest{Name: "test-runner", RunnerGroupID: 7, Labels: []string{"self-hosted", "test"}})
++			require.NoError(t, err)
++			assert.Equal(t, int64(42), jit.GetRunner().GetID())
++			require.NoError(t, target.remove(context.Background(), client, jit.GetRunner().GetID()))
++			assert.Equal(t, 3, calls)
++		})
++	}
++}
++
++func TestRunnerTargetHTTPErrors(t *testing.T) {
++	for _, target := range []runnerTarget{{owner: "acme"}, {owner: "alice", repo: "project"}} {
++		for _, status := range []int{http.StatusNotFound, http.StatusForbidden, http.StatusInternalServerError} {
++			t.Run(fmt.Sprintf("%v/%d", target, status), func(t *testing.T) {
++				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++					w.Header().Set("Content-Type", "application/json")
++					w.WriteHeader(status)
++					fmt.Fprint(w, `{"message":"test failure"}`)
++				}))
++				defer server.Close()
++				client := github.NewClient(server.Client())
++				client.BaseURL, _ = url.Parse(server.URL + "/")
++				_, err := target.installation(context.Background(), client)
++				require.Error(t, err)
++				_, err = target.jit(context.Background(), client, &github.GenerateJITConfigRequest{Name: "test"})
++				require.Error(t, err)
++				err = target.remove(context.Background(), client, 42)
++				if status == http.StatusNotFound {
++					require.NoError(t, err)
++				} else {
++					require.Error(t, err)
++				}
++				ctx, cancel := context.WithCancel(context.Background())
++				cancel()
++				require.Error(t, target.remove(ctx, client, 42))
++			})
++		}
++	}
++}
++
++func TestStartRegisteredRunner(t *testing.T) {
++	startupErr := errors.New("guest startup failed")
++	cleaned := 0
++	err := startRegisteredRunner(func() error { return startupErr }, func() { cleaned++ })
++	require.ErrorIs(t, err, startupErr)
++	assert.Equal(t, 1, cleaned)
++	require.NoError(t, startRegisteredRunner(func() error { return nil }, func() { cleaned++ }))
++	assert.Equal(t, 1, cleaned, "normal exit cleanup owns a successfully started registration")
++}
++
++func TestRunnerTargetLabel(t *testing.T) {
++	assert.Equal(t, "acme", (&RunnerConfig{Organization: "acme"}).TargetLabel())
++	assert.Equal(t, "repo:alice/project", (&RunnerConfig{Repository: "alice/project"}).TargetLabel())
++}

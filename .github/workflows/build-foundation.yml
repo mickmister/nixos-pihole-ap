@@ -1,0 +1,145 @@
+name: Build host and guest images
+on:
+  push:
+    branches: ['vk/9d3a-nixos-raspberry']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  images:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.31.2/install
+          install_sha256: 078e2ffeddf6a9c1f22adf41458ccc46a58bb26911a9e01579645314f9982994
+          enable_kvm: false
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            max-jobs = 2
+            cores = 4
+      - name: Evaluate all modules and derivations
+        run: |
+          nix flake check --no-build --no-update-lock-file
+          bash -n tools/host-install/provision-thinpool
+          python3 tests/build-foundation.py
+          PYTHONDONTWRITEBYTECODE=1 python3 tests/ordinary-boot.py
+      - name: Full upstream unit suite and runtime contracts
+        run: |
+          nix build --no-update-lock-file --print-build-logs .#checks.x86_64-linux.fireactions .#checks.x86_64-linux.runtime-contract .#checks.x86_64-linux.enforcement-state
+      - name: Evidence integration, ingress loss provenance and proposals
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          sudo -n timeout 180 unshare --net --mount bash tools/host-install/test-source-isolated --isolated 2>&1 | tee artifacts/source-tests.log
+      - name: Installed locked proposal and normalization dependencies (no provider calls)
+        run: |
+          nix build --no-update-lock-file .#fireactions-runtime -o result-runtime
+          result-runtime/bin/fireactions-observability-python tools/host-install/check-runtime-dependencies.py result-runtime tests/fixtures/reviewed-publisher/.github/scripts/private-observability.py
+      - name: Real isolated TAP, native firewall, production daemon and FA Pool integration
+        run: |
+          set -euo pipefail
+          nix build --no-update-lock-file .#runtime-test-tools -o result-runtime-tools
+          nix build --no-update-lock-file .#runtime-native-firewall -o result-native-firewall
+          nix build --no-update-lock-file .#fireactions-pool-fixture -o result-pool-fixture
+          mkdir -p artifacts
+          # Resolve as the runner, before sudo/UID drops: workspace ancestry
+          # may be private, whereas production injects immutable store paths.
+          PATH="$(readlink -e result-runtime-tools/bin):$PATH"
+          RUNTIME_SQUID="$(readlink -e result-runtime-tools/bin/squid)"
+          RUNTIME_CONNTRACK="$(readlink -e result-runtime-tools/bin/conntrack)"
+          RUNTIME_FA_FIXTURE="$(readlink -e result-pool-fixture/bin/fa-pool-fixture)"
+          RUNTIME_NATIVE_FIREWALL="$(readlink -e result-native-firewall)"
+          export PATH RUNTIME_SQUID RUNTIME_CONNTRACK RUNTIME_FA_FIXTURE RUNTIME_NATIVE_FIREWALL
+          for suite in packets daemon; do
+            sudo -n env PATH="$PATH" RUNTIME_TEST="$suite" RUNTIME_SQUID="$RUNTIME_SQUID" RUNTIME_CONNTRACK="$RUNTIME_CONNTRACK" RUNTIME_FA_FIXTURE="$RUNTIME_FA_FIXTURE" RUNTIME_NATIVE_FIREWALL="$RUNTIME_NATIVE_FIREWALL" PYTHONDONTWRITEBYTECODE=1 unshare --net --mount bash tools/runtime-enforcement/test-isolated --isolated | tee "artifacts/runtime-$suite.log"
+          done
+      - name: Build real host disk, closure and guests
+        run: |
+          mkdir -p artifacts
+          for output in host-system host-qcow2 host-closure runtime-closure delivery-source guest-fixture guest-development guest-assistant guest-kernel-config fireactions-kernel image-manifest; do
+            nix build --no-update-lock-file --print-build-logs ".#$output" -o "result-$output"
+          done
+          cp -L result-host-qcow2/*.qcow2 artifacts/host.qcow2
+          cp -L result-host-closure/system-closure.tar.gz artifacts/
+          cp -L result-runtime-closure/runtime-closure.tar.gz artifacts/
+          cp -L result-delivery-source/source.tar.gz result-delivery-source/source-manifest.json artifacts/
+          for profile in fixture development assistant; do
+            cp -L "result-guest-$profile" "artifacts/guest-$profile.tar.gz"
+          done
+          nix derivation show .#fireactions-kernel > artifacts/kernel-derivation.json
+          python3 tools/host-install/check-kernel-derivation.py artifacts/kernel-derivation.json --elf result-fireactions-kernel/vmlinux
+          cp -L result-fireactions-kernel/vmlinux artifacts/vmlinux
+          cp -L result-guest-kernel-config artifacts/guest-kernel.config
+          python3 packages/guests/check-kernel-config.py artifacts/guest-kernel.config
+          cp -L result-image-manifest artifacts/build-inputs.json
+      - name: Inspect actual artifact formats and rootfs closure
+        run: |
+          readelf -h artifacts/vmlinux | tee artifacts/kernel-elf.txt
+          grep -q 'Advanced Micro Devices X86-64' artifacts/kernel-elf.txt
+          readelf -S artifacts/vmlinux | grep -F '.BTF'
+          python3 tools/host-install/check-images.py artifacts/guest-*.tar.gz | tee artifacts/rootfs-validation.jsonl
+          nix shell --no-update-lock-file .#qemu-tools --command qemu-img check artifacts/host.qcow2
+          nix shell --no-update-lock-file .#qemu-tools --command qemu-img info --output=json artifacts/host.qcow2 > artifacts/disk-info.json
+      - name: Ordinary TCG host and first-activation guest boot
+        run: |
+          nix shell --no-update-lock-file .#qemu-tools --command sh -c 'sudo env PATH="$PATH" python3 tools/host-install/ordinary-boot.py artifacts result-host-system'
+      - name: Hash actual artifacts and publish honest validation levels
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          root = pathlib.Path('artifacts')
+          artifacts = {}
+          for path in sorted(root.iterdir()):
+              h = hashlib.sha256()
+              with path.open('rb') as f:
+                  for chunk in iter(lambda: f.read(1024*1024), b''): h.update(chunk)
+              artifacts[path.name] = {'sha256': h.hexdigest(), 'bytes': path.stat().st_size}
+          (root/'manifest.json').write_text(json.dumps({
+              'schema': 1, 'source': os.environ['SOURCE_SHA'], 'architecture': 'x86_64-linux',
+              'inputs': json.loads((root/'build-inputs.json').read_text()),
+              'sourceBundle': json.loads((root/'source-manifest.json').read_text()),
+              'artifacts': artifacts,
+              'validation': {'derivationBuilds': 'PASS', 'elfAndRootfsContracts': 'PASS',
+                  'ordinaryBoot': 'PASS', 'nestedKVM': 'pendingTarget',
+                  'sourceSuitesNamespaceIsolated': 'PASS',
+                  'T06T08LocalNativePacketsAndActualDaemonPoolFixture': 'PASS',
+                  'T06T08TargetFirecrackerSystemdIntegration': 'pendingTarget',
+                  'T09HelperLocalContracts': 'PASS', 'T09RealRunnerHookOrdering': 'pendingTarget',
+                  'remotePublisherActivation': 'pendingPublicationAndConsumerRepins',
+                  'nativeOTLPDependencies': 'packagedExactNormalizerCheckedNotCaptureAcceptance',
+                  'durableProviderStorageAdapter': 'hostOfflineReportExportOnlyNotRemoteGuestACK',
+                  'scheduledLocalPruning': 'exclusiveOwnerDailyOfflineAttemptBusySafe',
+                  'providerSpecificAgent': 'existingCommandInstallationSelectionIsDeploymentInput',
+                  'providerHelloWorld': 'pendingT18Deployment', 'S3IAMRetention': 'pendingT17Target',
+                  'forkProtectionPermissions': 'pendingTarget'}}, indent=2)+'\n')
+          PY
+          (cd artifacts && sha256sum * > SHA256SUMS)
+      - name: Retain boot diagnostics on required gate failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: boot-diagnostics-${{ github.sha }}
+          path: |
+            artifacts/*serial.log
+            artifacts/host-boot-provenance.json
+            artifacts/runtime-*.log
+            artifacts/source-tests.log
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fireactions-x86_64-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 14

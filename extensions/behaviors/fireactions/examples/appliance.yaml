@@ -1,0 +1,58 @@
+{
+  "id": "cf3a603b-c117-4ae8-ad0a-ad6b39cbcbf0",
+  "name": "example-appliance",
+  "type": "@mickmister/fireactions/appliance",
+  "version": 1,
+  "globalArguments": {
+    "connection": {
+      "apiUrl": "https://pve.example.invalid:8006",
+      "node": "node",
+      "skipTlsVerify": false,
+      "tokenId": "test@pve!installer",
+      "tokenSecret": "${{ vault.get(\"site\", \"proxmox-token\") }}"
+    },
+    "vmid": 123,
+    "vmName": "appliance",
+    "owner": "12345678-1234-4234-8234-123456789abc",
+    "cores": 2,
+    "memoryMiB": 2048,
+    "osDiskGiB": 8,
+    "diskStorage": "local",
+    "importStorage": "local",
+    "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB",
+    "network": {
+      "mode": "existing-isolated",
+      "vnet": "isolated",
+      "zone": "test",
+      "subnet": "test-subnet",
+      "dhcpServer": "dnsmasq",
+      "gateway": "192.0.2.1",
+      "snat": 1,
+      "revision": "38dd245fceebc4410c5504d1da44f2210fbcfd609ccc89e929e2171623ffa8de",
+      "policyRulesSha256": "ebb41926466f41b05d3d4a7b57a600adc39b40c59b9229aa6764320e1c0bfd89",
+      "operatorCidr": "192.0.2.0/24",
+      "approval": {
+        "revision": "38dd245fceebc4410c5504d1da44f2210fbcfd609ccc89e929e2171623ffa8de",
+        "approvedBy": "external reviewer",
+        "operatorRoute": "reviewed route",
+        "isolationPolicy": "reviewed negative packet tests"
+      }
+    },
+    "release": {
+      "sourceRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "assetId": "reviewed-release/disk",
+      "sha256": "a3d67b9b2b61f079d072db050e69715484d5f8752851f06116fadbe5376e773a",
+      "localDisk": "/tmp/example.qcow2",
+      "virtualSizeGiB": 4,
+      "updateFlake": "github:example/appliance/accepted#appliance",
+      "bootstrapContract": "fireactions-management0-v1",
+      "buildRecord": {
+        "sha256": "a3d67b9b2b61f079d072db050e69715484d5f8752851f06116fadbe5376e773a",
+        "sourceRevision": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "updateFlake": "github:example/appliance/accepted#appliance",
+        "managementInterface": "management0",
+        "contract": "fireactions-management0-v1"
+      }
+    }
+  }
+}

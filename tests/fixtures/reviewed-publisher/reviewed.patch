@@ -1,0 +1,544 @@
+diff --git a/.github/actions/private-observability/run.cjs b/.github/actions/private-observability/run.cjs
+--- a/.github/actions/private-observability/run.cjs
++++ b/.github/actions/private-observability/run.cjs
+@@ -3,8 +3,17 @@
+ const fs = require('node:fs');
+ module.exports = phase => {
+   const env = {...process.env, OTEL_SDK_DISABLED: 'true'};
+-  for (const suffix of ['URL', 'REGION', 'BUCKET', 'PREFIX', 'PATH_STYLE', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY']) {
+-    env['S3_CACHE_' + suffix] = env['INPUT_S3-' + suffix.replaceAll('_', '-')];
++  if (env.FIREACTIONS_GUEST === '1') {
++    // Do not map/read S3 input values in a FireActions guest. Remove inherited
++    // credential namespaces too; no broad hosted transport fallback is allowed.
++    for (const key of Object.keys(env)) {
++      if (/^(INPUT_S3-|S3_CACHE_|AWS_|GC_OBSERVABILITY_)/.test(key)) delete env[key];
++    }
++    if (!env.FIREACTIONS_EVIDENCE_URL) throw new Error('FireActions collector unavailable');
++  } else {
++    for (const suffix of ['URL', 'REGION', 'BUCKET', 'PREFIX', 'PATH_STYLE', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY']) {
++      env['S3_CACHE_' + suffix] = env['INPUT_S3-' + suffix.replaceAll('_', '-')];
++    }
+   }
+   // Thoth installs the OTLP SDK/decoder before its post-hook. Pre must remain
+   // stdlib-only so capture can begin before observer dependency installation.
+diff --git a/.github/scripts/fireactions-evidence-upload.py b/.github/scripts/fireactions-evidence-upload.py
+new file mode 100644
+--- /dev/null
++++ b/.github/scripts/fireactions-evidence-upload.py
+@@ -0,0 +1,59 @@
++#!/usr/bin/env python3
++"""Credential-free fixed host collector uploader. No S3 dependency/fallback."""
++import ipaddress
++import json
++import os
++import sys
++import urllib.parse
++import urllib.request
++
++MAX_BODY = 4 * 1024 * 1024 + 4096
++
++
++def collector_url(env):
++    if env.get('FIREACTIONS_GUEST') != '1':
++        raise ValueError('explicit FireActions guest mode required')
++    value = env.get('FIREACTIONS_EVIDENCE_URL', '')
++    parsed = urllib.parse.urlsplit(value)
++    if (parsed.scheme != 'http' or parsed.username or parsed.password or
++        parsed.port != 3127 or parsed.path != '/evidence' or parsed.query or parsed.fragment):
++        raise ValueError('fixed collector unavailable')
++    address = ipaddress.IPv4Address(parsed.hostname)
++    if not address.is_private or address.is_loopback or address.is_link_local or int(address) % 4 != 1:
++        raise ValueError('generation host /30 collector required')
++    return value
++
++
++class NoRedirect(urllib.request.HTTPRedirectHandler):
++    def redirect_request(self, *_):
++        raise ValueError('collector redirect refused')
++
++
++def upload(env, members):
++    url = collector_url(env)
++    body = json.dumps({'v': 1, 'members': members}, separators=(',', ':'), allow_nan=False).encode()
++    if not 0 < len(body) <= MAX_BODY:
++        raise ValueError('request bound')
++    request = urllib.request.Request(url, body, {'Content-Type': 'application/json'}, method='POST')
++    # Never send guest proxy credentials or route this through workload HTTP_PROXY.
++    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
++    with opener.open(request, timeout=15) as response:
++        raw = response.read(65537)
++        if len(raw) > 65536 or response.status != 200:
++            raise ValueError('collector receipt bound/status')
++    receipt = json.loads(raw)
++    if receipt.get('classification') != 'untrusted-guest-evidence' or not receipt.get('receipt', {}).get('members'):
++        raise ValueError('collector did not accept')
++    return receipt
++
++
++if __name__ == '__main__':
++    try:
++        raw = sys.stdin.buffer.read(MAX_BODY + 1)
++        if len(raw) > MAX_BODY:
++            raise ValueError('input bound')
++        upload(os.environ, json.loads(raw))
++        print('Private advisory evidence accepted by host collector.')
++    except Exception:
++        print('Private evidence not accepted; details withheld.', file=sys.stderr)
++        sys.exit(1)
+diff --git a/.github/scripts/private-observability.py b/.github/scripts/private-observability.py
+--- a/.github/scripts/private-observability.py
++++ b/.github/scripts/private-observability.py
+@@ -25,8 +25,33 @@
+ 
+ 
+ def write_json(path, value):
+-    path.write_text(json.dumps(value, indent=2) + '\n')
+-    path.chmod(0o600)
++    # A reader sees either no record/the previous record, or the complete new
++    # record. Never expose the destination while it is being written.
++    data = json.dumps(value, indent=2) + '\n'
++    fd, temporary = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
++    try:
++        with os.fdopen(fd, 'w') as output:
++            output.write(data)
++            output.flush()
++        os.replace(temporary, path)
++    finally:
++        Path(temporary).unlink(missing_ok=True)
++
++
++def read_ready(path, expected_pid=None):
++    # Missing means not yet published; malformed/mismatched records fail closed,
++    # not a reason to extend the startup deadline or retry invalid JSON.
++    with path.open('rb') as source:
++        raw = source.read(4097)
++    if path.is_symlink() or len(raw) > 4096:
++        raise ValueError('invalid receiver readiness size/type')
++    value = json.loads(raw)
++    if (type(value) is not dict or set(value) != {'pid', 'port'} or
++        type(value['pid']) is not int or not 0 < value['pid'] <= 2**31 - 1 or
++        type(value['port']) is not int or not 0 < value['port'] <= 65535 or
++        (expected_pid is not None and value['pid'] != expected_pid)):
++        raise ValueError('invalid receiver readiness')
++    return value
+ 
+ 
+ def secret_fragments(raw):
+@@ -65,19 +90,85 @@
+ 
+ 
+ def serve(root):
++    # A single synchronous receiver, but every byte read is deadline-bounded
++    # BEFORE BaseHTTPRequestHandler reads request line/headers. SIGTERM closes
++    # the active socket and interrupts the main loop; no shutdown helper thread.
++    active = [None]
++    coverage = {'rejected': 0, 'dropped': 0, 'incomplete': 0}
++    def record(name):
++        coverage[name] = min(2**31 - 1, coverage[name] + 1)
++        write_json(root / 'receiver-coverage.json', coverage)
++    class HeaderReader:
++        def __init__(self, stream, connection):
++            self.stream, self.connection = stream, connection
++            self.deadline = time.monotonic() + 5
++            self.count = self.lines = 0
++        def readline(self, limit=-1):
++            self.lines += 1
++            if self.lines > 32:
++                raise ValueError('header count')
++            line = bytearray()
++            while True:
++                remaining = self.deadline - time.monotonic()
++                if remaining <= 0 or self.count >= 8192:
++                    raise ValueError('header deadline/size')
++                self.connection.settimeout(remaining)
++                byte = self.stream.read1(1)
++                if not byte:
++                    break
++                self.count += 1
++                line.extend(byte)
++                if byte == b'\n':
++                    break
++            return bytes(line)
++        def __getattr__(self, name):
++            return getattr(self.stream, name)
+     class Receiver(http.server.BaseHTTPRequestHandler):
++        timeout = 5
++        def setup(self):
++            super().setup()
++            active[0] = self.connection
++            self.rfile = HeaderReader(self.rfile, self.connection)
++        def handle(self):
++            try:
++                super().handle()
++            except (ValueError, OSError, TimeoutError):
++                record('incomplete')
++                self.close_connection = True
++            finally:
++                active[0] = None
+         def log_message(self, *_):
+             pass
++        def log_error(self, message, *args):
++            # BaseHTTPRequestHandler catches socket TimeoutError internally.
++            if 'timed out' in message:
++                record('incomplete')
+ 
+         def do_POST(self):
+             kind = self.path.removeprefix('/v1/')
+             if kind not in ('traces', 'metrics', 'logs') or self.path != '/v1/' + kind:
+                 self.send_error(404); return
++            self.close_connection = True
+             try:
++                if (len(self.headers.get_all('Content-Length', [])) != 1 or
++                    len(self.headers.get_all('Content-Type', [])) != 1 or
++                    len(self.headers.get_all('Content-Encoding', [])) > 1 or
++                    self.headers.get('Transfer-Encoding') is not None):
++                    raise ValueError()
+                 size = int(self.headers['Content-Length'])
+-                if size < 0:
++                if not 0 <= size <= 1024 * 1024:
+                     raise ValueError()
++                self.connection.settimeout(5)
++                count, staged_bytes = 0, 0
++                for candidate in root.iterdir():
++                    if candidate.suffix in ('.traces', '.metrics', '.logs', '.partial'):
++                        count += 1
++                        staged_bytes += candidate.stat().st_size
++                        if count >= 256 or staged_bytes + size > 32 * 1024 * 1024:
++                            record('dropped')
++                            raise ValueError()
+             except (TypeError, ValueError):
++                record('rejected')
+                 self.send_error(411); return
+             target = root / (uuid.uuid4().hex + '.' + kind)
+             temporary = target.with_suffix('.partial')
+@@ -86,10 +177,14 @@
+                 output.write((self.headers.get('Content-Type', '') + '\n' +
+                               self.headers.get('Content-Encoding', '') + '\n').encode())
+                 remaining = size
++                deadline = time.monotonic() + 5
+                 while remaining:
+-                    chunk = self.rfile.read(min(remaining, 1024 * 1024))
++                    self.connection.settimeout(max(0.001, deadline - time.monotonic()))
++                    if time.monotonic() >= deadline:
++                        raise TimeoutError('body deadline')
++                    chunk = self.rfile.read1(min(remaining, 65536))
+                     if not chunk:
+-                        return
++                        raise ValueError('incomplete body')
+                     output.write(chunk); remaining -= len(chunk)
+             temporary.rename(target)
+             self.send_response(200)
+@@ -98,11 +193,18 @@
+             if 'json' in self.headers.get('Content-Type', ''):
+                 self.wfile.write(b'{}')
+ 
+-    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Receiver)
+-    write_json(root / 'ready.json', {'pid': os.getpid(), 'port': server.server_port})
+-    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+-    server.serve_forever()
+-    server.server_close()
++    server = http.server.HTTPServer(('127.0.0.1', 0), Receiver)
++    def stop(*_):
++        if active[0] is not None:
++            active[0].close()
++        raise SystemExit(0)
++    signal.signal(signal.SIGTERM, stop)
++    signal.signal(signal.SIGINT, stop)
++    try:
++        write_json(root / 'ready.json', {'pid': os.getpid(), 'port': server.server_port})
++        server.serve_forever(poll_interval=.1)
++    finally:
++        server.server_close()
+ 
+ 
+ def trace_context(env):
+@@ -119,29 +221,52 @@
+         'github_run_attempt': attempt, 'traceparent': f'00-{trace}-{parent}-01'}
+ 
+ 
++def fireactions(env):
++    # Explicit marker is installed by the host admission hook, not S3 inputs.
++    return env.get('FIREACTIONS_GUEST') == '1'
++
++
++def uploader():
++    spec = importlib.util.spec_from_file_location('fireactions_upload', SCRIPT.with_name('fireactions-evidence-upload.py'))
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
+ def prepare(env, store=None):
+-    store = store or cache.S3(env)
++    guest = fireactions(env)
++    if guest:
++        uploader().collector_url(env)  # Missing collector fails BEFORE any S3 setup.
++    else:
++        store = store or cache.S3(env)
+     secret_fragments(env.get('INPUT_SECRETS-TO-REDACT', '{}'))
+     context_key, context = trace_context(env)
+     content = json.dumps(context, sort_keys=True).encode()
+-    store.put(context_key, content)
+-    if store.get(context_key, len(content)) != content:
+-        raise RuntimeError('private trace context readback failed')
++    if guest:
++        context_key = ''  # Host creates generation-local context; no shared prefix.
++    else:
++        store.put(context_key, content)
++        if store.get(context_key, len(content)) != content:
++            raise RuntimeError('private trace context readback failed')
+     root = Path(tempfile.mkdtemp(prefix='private-observability-', dir=env['RUNNER_TEMP']))
+     with (root / 'receiver.log').open('wb') as log:
+         child = subprocess.Popen([sys.executable, str(SCRIPT), 'serve', str(root)],
+                                  env={k: env[k] for k in ('PATH', 'LANG') if k in env},
+                                  start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+-    for _ in range(200):
+-        if (root / 'ready.json').exists():
+-            break
+-        if child.poll() is not None:
+-            raise RuntimeError('private receiver failed to start')
+-        time.sleep(0.05)
+-    else:
++    try:
++        for _ in range(200):
++            if child.poll() is not None:
++                raise RuntimeError('private receiver failed to start')
++            try:
++                ready = read_ready(root / 'ready.json', child.pid)
++                break
++            except FileNotFoundError:
++                time.sleep(0.05)
++        else:
++            raise RuntimeError('private receiver did not become ready')
++    except Exception:
+         child.terminate()
+-        raise RuntimeError('private receiver did not become ready')
+-    ready = json.loads((root / 'ready.json').read_text())
++        raise
+     with open(env['GITHUB_STATE'], 'a') as out:
+         out.write(f'capture_dir={root}\n')
+     with open(env['GITHUB_ENV'], 'a') as out:
+@@ -190,7 +315,7 @@
+                     try:
+                         message.bytes_value = replace_secrets(value.decode(), fragments).encode()
+                     except UnicodeDecodeError:
+-                        pass
++                        raise RuntimeError('opaque OTLP bytes_value redaction unsupported') from None
+         scrub(message)
+         return message.SerializeToString()
+     except Exception:
+@@ -234,7 +359,174 @@
+                               for name, data in sorted(files.items())]
+ 
+ 
++def bounded_read(path, limit=1024 * 1024):
++    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
++        raise RuntimeError('capture member bound/type')
++    with path.open('rb') as source:
++        data = source.read(limit + 1)
++    if len(data) > limit:
++        raise RuntimeError('capture member bound')
++    return data
++
++
++def sensitive_key(key):
++    key = re.sub('[^a-z0-9]', '', key.lower())
++    return key in {'password', 'passwd', 'pwd', 'secret', 'apikey', 'accesstoken',
++                   'refreshtoken', 'authorization', 'proxyauthorization', 'cookie',
++                   'setcookie', 'clientsecret', 'secretaccesskey', 'awssecretaccesskey',
++                   'privatekey', 'token', 'httpauthorization', 'httprequestheaderauthorization'}
++
++
++def redact_sensitive(value):
++    if value is None:
++        return None
++    if isinstance(value, str):
++        return '***'
++    if isinstance(value, list):
++        return [redact_sensitive(item) for item in value]
++    if isinstance(value, dict):
++        return {key: redact_sensitive(item) for key, item in value.items()}
++    raise RuntimeError('non-string sensitive credential refused')
++
++
++def collector_scrub(raw, fragments, structured=False):
++    text = raw.decode('utf-8', errors='strict')
++    if any(len(line.encode()) > 65536 for line in text.splitlines()):
++        raise RuntimeError('capture line bound')
++    def scrub(value):
++        if isinstance(value, str):
++            value = replace_secrets(value, fragments)
++            value = re.sub(r'AKIA[A-Z0-9]{16}|(?i:Bearer)\s+[A-Za-z0-9._~+/-]{8,}', '***', value)
++            if re.search(r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?i:(?:password|secret_access_key|api_key)\s*[=:]\s*[^\s*]{4,})', value):
++                raise RuntimeError('residual credential marker; publication refused')
++            if any(secret in value for secret in fragments):
++                raise RuntimeError('known value remains; publication refused')
++            return value
++        if isinstance(value, list):
++            return [scrub(item) for item in value]
++        if isinstance(value, dict):
++            result = {}
++            for key, item in value.items():
++                key = scrub(key)
++                if key in result:
++                    raise RuntimeError('redacted key collision')
++                if sensitive_key(key):
++                    result[key] = redact_sensitive(item)
++                elif key == 'value' and isinstance(value.get('key'), str) and sensitive_key(value['key']):
++                    result[key] = redact_sensitive(item)
++                else:
++                    result[key] = scrub(item)
++            return result
++        return value
++    return json.dumps(scrub(json.loads(text)), separators=(',', ':')) if structured else scrub(text)
++
++
++def publish_collector(root, env):
++    client = uploader()
++    client.collector_url(env)
++    fragments = secret_fragments(env.get('INPUT_SECRETS-TO-REDACT', '{}'))
++    groups, group_bytes = {}, {}
++    coverage = {'unsupported': 0, 'empty': 0, 'candidates': 0, 'accepted': 0,
++                'traces': 0, 'metrics': 0, 'logs': 0, 'firewall': 0,
++                'dropped': 0, 'rejected': 0, 'incomplete': 0,
++                'audit_json': 'omitted-not-collected', 'receiver_status': 'missing',
++                'classification': 'untrusted-guest-evidence', 'success': 'unknown'}
++    receiver_coverage = root / 'receiver-coverage.json'
++    if receiver_coverage.exists():
++        value = json.loads(bounded_read(receiver_coverage, 4096))
++        for name in ('dropped', 'rejected', 'incomplete'):
++            count = value.get(name)
++            if type(count) is not int or not 0 <= count <= 2**31-1:
++                raise RuntimeError('receiver coverage bound')
++            coverage[name] = count
++        coverage['receiver_status'] = 'recorded'
++    elif (root / 'ready.json').exists():
++        coverage['receiver_status'] = 'no-errors-recorded'
++    for kind in ('traces', 'metrics', 'logs'):
++        for path in root.glob('*.' + kind):
++            coverage['candidates'] += 1
++            if coverage['candidates'] > 256:
++                raise RuntimeError('capture candidate bound')
++            data = bounded_read(path)
++            content_type, encoding, body = data.split(b'\n', 2)
++            if encoding == b'gzip':
++                with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
++                    raw = stream.read(1024 * 1024 + 1)
++            elif not encoding:
++                raw = body
++            else:
++                coverage['unsupported'] += 1
++                continue
++            if len(raw) > 1024 * 1024:
++                raise RuntimeError('capture expansion bound')
++            try:
++                if content_type == b'application/x-protobuf':
++                    # Normalize ALL supported protobuf, not only a byte-level
++                    # residual hit. Unknown format is coverage, never opaque upload.
++                    normalized = normalize_otlp(raw, kind, fragments, 'OTLP normalization failed')
++                    from google.protobuf.json_format import MessageToDict
++                    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
++                    from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import ExportMetricsServiceRequest
++                    from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
++                    types = dict(traces=ExportTraceServiceRequest, metrics=ExportMetricsServiceRequest, logs=ExportLogsServiceRequest)
++                    raw = json.dumps(MessageToDict(types[kind].FromString(normalized))).encode()
++                elif content_type != b'application/json':
++                    coverage['unsupported'] += 1
++                    continue
++                value = json.loads(collector_scrub(raw, fragments, structured=True))
++                if type(value) is not dict:
++                    raise ValueError('object required')
++                def populated(item):
++                    if isinstance(item, dict):
++                        return any(populated(child) for child in item.values())
++                    if isinstance(item, list):
++                        return any(populated(child) for child in item)
++                    return item is not None and item != ''
++                if not populated(value):
++                    coverage['empty'] += 1
++                    continue
++            except ImportError:
++                coverage['unsupported'] += 1
++                continue
++            except RuntimeError as error:
++                # Missing optional decoder is format coverage. Supported-format
++                # parse/redaction/residual errors refuse the entire publication.
++                if str(error).endswith('(OTLP decoder unavailable)'):
++                    coverage['unsupported'] += 1
++                    continue
++                raise
++            group_bytes[kind] = group_bytes.get(kind, 0) + len(json.dumps(value, separators=(',', ':')).encode()) + 1
++            if group_bytes[kind] > 1024 * 1024 - 4096:
++                raise RuntimeError('normalized kind aggregate bound')
++            groups.setdefault(kind, []).append(value)
++            coverage['accepted'] += 1
++            coverage[kind] += 1
++    members = {}
++    for kind, values in groups.items():
++        if kind == 'logs':
++            members[kind] = '\n'.join(json.dumps(value, separators=(',', ':')) for value in values)
++        else:
++            members[kind] = json.dumps({'captures': values}, separators=(',', ':'))
++    firewall = root / 'firewall/cargowall.log'
++    if firewall.is_file():
++        members['firewall'] = collector_scrub(bounded_read(firewall), fragments)
++        coverage['firewall'] = int(bool(members['firewall'].strip()))
++    # CargoWall audit JSON is intentionally NOT sent in fixed T11 member slots.
++    # Report this omission explicitly, rather than implying complete capture.
++    # Missing/unsupported/empty capture is explicit advisory data, not fabricated
++    # trace success. Coverage always survives even when logs are unavailable.
++    coverage_line = json.dumps({'capture_coverage': coverage}, separators=(',', ':'))
++    members['logs'] = (members.get('logs', '') + '\n' + coverage_line).lstrip('\n')
++    if any(len(value.encode()) > 1024 * 1024 for value in members.values()):
++        raise RuntimeError('normalized member bound')
++    receipt = client.upload(env, members)
++    write_json(root / 'receipt.json', receipt)
++    return receipt
++
++
+ def publish(root, env, store=None):
++    if fireactions(env):
++        return publish_collector(root, env)
+     store = store or cache.S3(env)
+     repository = env['GITHUB_REPOSITORY']
+     run, attempt = env['GITHUB_RUN_ID'], env['GITHUB_RUN_ATTEMPT']
+@@ -317,18 +609,24 @@
+     root = Path(value)
+     try:
+         receipt = publish(root, env)
+-        publish_nugs(receipt, env)
+-        with open(env['GITHUB_STEP_SUMMARY'], 'a') as out:
+-            out.write(f'### Private observability\nVerified {len(receipt["members"])} OTel/firewall payload members '
+-                      f'({receipt["bytes"]} archived bytes). SHA-256: `{receipt["sha256"]}`.\n')
+-        print('Private OTel/firewall upload and readback verified.')
++        if fireactions(env):
++            with open(env['GITHUB_STEP_SUMMARY'], 'a') as out:
++                out.write('### Private observability\nHost collector accepted bounded advisory evidence; '
++                          'capture completeness and event truth are not established.\n')
++            print('Private advisory evidence accepted by generation-bound host collector.')
++        else:
++            publish_nugs(receipt, env)
++            with open(env['GITHUB_STEP_SUMMARY'], 'a') as out:
++                out.write(f'### Private observability\nVerified {len(receipt["members"])} OTel/firewall payload members '
++                          f'({receipt["bytes"]} archived bytes). SHA-256: `{receipt["sha256"]}`.\n')
++            print('Private OTel/firewall upload and readback verified.')
+     finally:
+-        ready = json.loads((root / 'ready.json').read_text())
++        ready = read_ready(root / 'ready.json')
+         try:
+             os.kill(ready['pid'], signal.SIGTERM)
+         except ProcessLookupError:
+             pass
+-        if env.get('GC_OBSERVABILITY_TOKEN'):
++        if not fireactions(env) and env.get('GC_OBSERVABILITY_TOKEN'):
+             request = urllib.request.Request('https://api.github.com/installation/token', method='DELETE',
+                       headers={'Authorization': 'Bearer ' + env['GC_OBSERVABILITY_TOKEN'],
+                                'Accept': 'application/vnd.github+json', 'User-Agent': 'private-observability'})
+@@ -351,6 +649,6 @@
+             raise ValueError('unknown phase')
+     except Exception as error:
+         # SDK/provider bodies, destinations and configured secret values stay private.
+-        reason = str(error) if type(error) is RuntimeError else type(error).__name__
++        reason = type(error).__name__
+         print(f'Private observability {sys.argv[1]} failed ({reason}); details withheld.', file=sys.stderr)
+         sys.exit(1)

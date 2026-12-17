@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# All source tests that may bind even loopback/Unix evidence sockets run here.
+set -euo pipefail
+if [[ ${1:-} != --isolated ]] || [[ $(readlink /proc/self/ns/net) == $(readlink /proc/1/ns/net) ]]; then
+  echo 'REFUSED: fresh sudo unshare --net --mount required' >&2; exit 1
+fi
+mount --make-rprivate /
+python3 - <<'PY'
+import json, subprocess
+links = json.loads(subprocess.check_output(['ip', '-j', 'link']))
+assert [x['ifname'] for x in links] == ['lo'], 'REFUSED: namespace is not empty'
+PY
+ip link set lo up
+export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/lib${PYTHONPATH:+:$PYTHONPATH}"
+python3 tools/host-install/test-contracts.py
+python3 tools/host-install/test-runtime-config.py
+# Nested namespace keeps this nft table out of all later source suites.
+unshare --net python3 tools/host-install/test-emergency-isolated.py --isolated
+python3 tools/guest-evidence/verify-publisher-source.py
+for suite in policy runtime-enforcement evidence-integration evidence-transport policy-proposals provider-storage; do
+  python3 -m unittest discover -s "tests/$suite" -v
+done

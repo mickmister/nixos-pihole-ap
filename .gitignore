@@ -1,0 +1,24 @@
+/result
+/result-*
+.direnv/
+__pycache__/
+*.py[cod]
+
+# Swamp runtime state, vault keys, pulled extensions and downloaded bundles
+.swamp/
+.swamp-sources.yaml
+node_modules/
+.claude/settings.local.json
+
+# Retained personal commissioning source; never package or import as a path flake.
+/site-local/
+# Existing tracked paths require parent-authorized git rm --cached migration.
+/.swamp.yaml
+/models/
+/vaults/
+/proxmox-ca.pem
+# Preserved runnable Mac commissioning sources. Parent must untrack explicitly.
+/extensions/models/github_delivery.ts
+/extensions/models/github_research.ts
+/extensions/models/proxmox_commissioning.ts
+/extensions/models/proxmox_image_upload.ts

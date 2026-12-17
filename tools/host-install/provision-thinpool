@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Explicit operator-only destructive action. Never invoked by a boot service.
+set -euo pipefail
+export LC_ALL=C
+if [[ $# != 2 || $2 != I_CONFIRM_THIS_BLANK_DEVICE_IS_DISPOSABLE ]]; then
+  echo 'usage: provision-thinpool /dev/disk/by-id/DEVICE I_CONFIRM_THIS_BLANK_DEVICE_IS_DISPOSABLE' >&2
+  exit 2
+fi
+[[ $EUID == 0 ]] || { echo 'root required' >&2; exit 1; }
+dev=$(readlink -f -- "$1")
+[[ -b $dev ]] || exit 1
+# Reject partitioned, mounted, swap, held, or signature-bearing devices.
+[[ $(lsblk -nr -o TYPE "$dev") == disk ]] || { echo 'whole blank disk required' >&2; exit 1; }
+[[ $(lsblk -nr -o NAME "$dev" | wc -l) == 1 ]] || exit 1
+[[ -z $(lsblk -nr -o MOUNTPOINTS "$dev" | tr -d '[:space:]') ]] || exit 1
+[[ -z $(wipefs -n --noheadings -o TYPE "$dev") ]] || exit 1
+[[ -z $(ls -A "/sys/class/block/$(basename "$dev")/holders") ]] || exit 1
+! vgs fireactions >/dev/null 2>&1 || { echo 'VG already exists; refusing' >&2; exit 1; }
+bytes=$(blockdev --getsize64 "$dev")
+(( bytes >= 32 * 1024 * 1024 * 1024 )) || { echo 'minimum 32GiB required' >&2; exit 1; }
+# Allocate 75% data + fixed 1GiB metadata (+ LVM metadata spare), retaining
+# >=~15% unallocated at minimum size. Never consume 100%FREE.
+pvcreate -- "$dev"
+vgcreate fireactions "$dev"
+lvcreate --type thin-pool -l 75%VG --poolmetadatasize 1G --poolmetadataspare y -n thinpool fireactions
+# Result mapper name is fireactions-thinpool, matching containerd.
+lvs --units b -o lv_name,lv_size,data_percent,metadata_percent fireactions
+vgs --units b -o vg_name,vg_free fireactions
+printf '%s\n' 'Pool created. Stop allocation at data >=80% OR metadata >=70% OR VG free <10%.'
+printf '%s\n' 'T08 controller must enforce thresholds before any allocation; factory manager remains disabled.'

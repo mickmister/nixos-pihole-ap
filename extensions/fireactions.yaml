@@ -1,0 +1,23 @@
+manifestVersion: 1
+name: '@mickmister/fireactions'
+version: '2026.12.12.5'
+description: 'GitHub-source MIT partial draft: existing-network commissioning retained; PUBLIC managed-network provisioning DISABLED before intent due to unresolved complete namespace capability. Managed isolation/task19.1 BLOCKED; not target accepted.'
+behaviors:
+  - fireactions/appliance.ts
+  - fireactions/managed-network.ts
+workflows:
+  - fireactions-install-appliance.yaml
+  - fireactions-provision-network.yaml
+additionalFiles:
+  - LICENSE
+  - behaviors/fireactions/transport.ts
+  - behaviors/fireactions/MANAGED-NETWORK.md
+  - behaviors/fireactions/README.md
+  - behaviors/fireactions/examples/appliance.yaml
+  - behaviors/fireactions/examples/config.json
+platforms:
+  - linux-x86_64
+  - darwin-aarch64
+labels:
+  - nixos
+  - appliance
