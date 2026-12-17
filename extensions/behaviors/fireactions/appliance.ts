@@ -5,6 +5,7 @@ import { z } from "npm:zod@4.1.12";
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { Api, Connection, validateConnection } from "./transport.ts";
+import { ManagedBinding, ManagedNetwork } from "./managed-network.ts";
 const id = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,14}$/);
 export const Release = z.strictObject({
   sourceRevision: z.string().regex(/^[0-9a-f]{40}$/),
@@ -54,6 +55,7 @@ export const Config = z.strictObject({
     }),
   }),
   release: Release,
+  managedNetwork: ManagedBinding.optional(),
 });
 export type Settings = z.infer<typeof Config>;
 export function digest(value: unknown): string {
@@ -184,6 +186,48 @@ const defaults: Record<string, string> = {
   template: "0",
   vcpus: "0",
 };
+export function validDhcpRanges(subnet: any): boolean {
+  const ipv4 = (s: unknown): number | null => {
+    if (
+      typeof s !== "string" ||
+      !/^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$/.test(s)
+    ) return null;
+    const parts = s.split(".").map(Number);
+    return parts.some((n) => n > 255)
+      ? null
+      : parts.reduce((a, b) => a * 256 + b, 0);
+  };
+  // Require the real API CIDR, not a synthetic request string. Snapshot hashes
+  // retain the actual parsed objects and therefore require renewed approval.
+  if (typeof subnet.cidr !== "string") return false;
+  const [network, prefix, extra] = subnet.cidr.split("/");
+  const lo = ipv4(network), bits = Number(prefix);
+  if (extra || lo === null || !/^(\d|[12]\d|3[0-2])$/.test(prefix)) {
+    return false;
+  }
+  const size = 2 ** (32 - bits), hi = lo + size - 1;
+  if (lo % size) return false;
+  let last = lo;
+  return Array.isArray(subnet["dhcp-range"]) &&
+    subnet["dhcp-range"].length > 0 &&
+    subnet["dhcp-range"].every((r: any) => {
+      if (
+        !object(r) ||
+        Object.keys(r).sort().join(",") !== "end-address,start-address"
+      ) return false;
+      const start = ipv4(r["start-address"]), end = ipv4(r["end-address"]);
+      if (
+        start === null || end === null || start <= last || start > end ||
+        end >= hi
+      ) return false;
+      const gateway = ipv4(subnet.gateway);
+      if (gateway === null || (start <= gateway && gateway <= end)) {
+        return false;
+      }
+      last = end;
+      return true;
+    });
+}
 export class Installer {
   readonly c: Settings;
   readonly base: string;
@@ -206,6 +250,23 @@ export class Installer {
   }
   async network(): Promise<void> {
     const n = this.c.network;
+    if (this.c.managedNetwork) {
+      const b = this.c.managedNetwork, p = b.plan;
+      if (
+        p.owner !== this.c.owner || p.node !== this.c.connection.node ||
+        p.zone !== n.zone || p.vnet !== n.vnet || p.gateway !== n.gateway ||
+        p.operatorCidr !== n.operatorCidr
+      ) throw new Error("Managed network installer binding mismatch");
+      await new ManagedNetwork(p, this.api, {
+        read: () => Promise.resolve(b.receipt),
+        write: () => Promise.reject(new Error("Read-only binding")),
+      }).inspect();
+      // VNet maps can drop later at host INPUT/OUTPUT, but routed host FORWARD
+      // does not traverse that map. Strict routed IPv6/DHCP paths remain unresolved.
+      throw new Error(
+        "Managed commissioning blocked: strict routed IPv6/DHCP and attachment enforcement contract unresolved; no VM staging/start permitted",
+      );
+    }
     const [
       v,
       zone,
@@ -224,6 +285,15 @@ export class Installer {
       this.api.request("GET", `/cluster/sdn/vnets/${n.vnet}/firewall/rules`),
       this.api.request("GET", `/cluster/sdn/vnets/${n.vnet}/firewall/options`),
     ]);
+    // A managed VNet may not downgrade into existing mode by omitting the
+    // optional receipt binding. The ownership marker is deliberately API-visible.
+    if (
+      typeof v?.alias === "string" && v.alias.startsWith("fireactions-managed:")
+    ) {
+      throw new Error(
+        "Managed network requires binding; commissioning blocked",
+      );
+    }
     const backend = zone.dhcp;
     const pending = [v, zone, subnet].filter((x) =>
       x.state || (x.pending && Object.keys(x.pending).length)
@@ -237,10 +307,8 @@ export class Installer {
       backend !== "dnsmasq" || subnet.gateway !== n.gateway ||
       Number(subnet.snat) !== 1 ||
       !Array.isArray(subnet["dhcp-range"]) || !subnet["dhcp-range"].length ||
-      !subnet["dhcp-range"].every((r: unknown) =>
-        typeof r === "string" &&
-        /^start-address=[0-9.]+,end-address=[0-9.]+$/.test(r)
-      ) || !Array.isArray(pending) || pending.length !== 0
+      !validDhcpRanges(subnet) || !Array.isArray(pending) ||
+      pending.length !== 0
     ) throw new Error("SDN configuration/prerequisites not verified");
     if (
       Number(policyOptions.enable) !== 1 ||

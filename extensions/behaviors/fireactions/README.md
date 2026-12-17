@@ -1,7 +1,13 @@
-# @mickmister/fireactions — existing isolated SDN appliance path
+# @mickmister/fireactions — Swamp network and appliance behaviors
 
-Pre-alpha, unreviewed, NOT publication/target accepted. License unspecified: parent
-must choose it and prove namespace ownership before distribution. V1 stops at an
+Pre-alpha, NOT target accepted. Reusable extension licensed MIT; see
+`extensions/LICENSE`. Distribution is GitHub source only. Extension-store login,
+namespace proof and store publication are not release requirements. Managed SDN
+configuration protocol is staged internally, but PUBLIC provisioning is DISABLED
+before any intent/lock/mutation: complete pre-mutation namespace evidence is not
+available from the inspected allowed APIs. Full managed appliance isolation is also
+blocked on strict routed-packet enforcement (see `MANAGED-NETWORK.md`). Task19.1
+is NOT complete; this is a safe partial draft awaiting owner decisions. V1 stops at an
 updateable NixOS appliance; no runners/jobs/provider/policy setup. No automatic
 reboot, deletion or image replacement during later native pull updates.
 
@@ -11,8 +17,13 @@ Manifest: `extensions/fireactions.yaml` (typed-directory resolution). Behavior a
 its relative transport import: `extensions/behaviors/fireactions/`. Workflow:
 `extensions/workflows/fireactions-install-appliance.yaml`. Explicit allowlist only;
 no personal models, CA, vaults, workspace marker, old commissioning sources, tests
-or archives are included. The pinned CLI file resolver and discovery API were
-executed offline; see implementation evidence for the bounded regex graph caveat.
+or archives are included. Actual pinned CLI registration/discovery and fresh
+installed package validation remain auth-gated and unverified; source import
+checks are not package discovery proof. Parent did separately execute actual pinned
+Swamp `bundleExtension()` on both entrypoints, load the shared-Zod modules and parse
+both workflows/manifest successfully (lane2/parent-bundle-validation.md). This is
+production-bundler library validation, not authenticated CLI registration or fresh
+installation.
 Do NOT mount this personal checkout as a source before parent finishes untracking.
 Use a clean generic checkout, or direct-content source registration restricted to
 the public behavior directory plus a separate workflow source:
@@ -37,15 +48,13 @@ export DENO_DIR=/ABS/WORKSPACE/.swamp/deno-cache
 $DENO check extensions/behaviors/fireactions/appliance.ts
 $DENO test --allow-read --allow-write extensions/behaviors/fireactions/appliance_test.ts
 $DENO lint extensions/behaviors/fireactions/*.ts
-swamp extension fmt extensions/fireactions.yaml --check --json
-swamp extension quality extensions/fireactions.yaml --json
-swamp extension push extensions/fireactions.yaml --dry-run --json
 ```
 
-Last three actually stop at `auth_gate_blocked/no_credential`. Human
-`swamp auth login` or legitimately provisioned `SWAMP_API_KEY` +
-`SWAMP_SIGNIN_TOKEN` required. No bypass or publication performed. After auth,
-create the local definition with `swamp behavior create @mickmister/fireactions/appliance my-appliance`,
+Store publication is not required for GitHub distribution. This pinned CLI also
+auth-gates local source registration: the current offline attempt returned
+`auth_gate_blocked/no_credential`. No login or credentials were used. Thus actual
+registration/discovery remains unverified here, distinct from Deno checks.
+With the CLI's ordinary account prerequisites satisfied, create the local definition with `swamp behavior create @mickmister/fireactions/appliance my-appliance`,
 then `swamp behavior edit my-appliance` and copy the example's reviewed local
 `globalArguments` (vault expression, never literal secret). Validate with
 `swamp behavior validate my-appliance` and `swamp workflow validate fireactions-install-appliance`.
@@ -76,7 +85,11 @@ must also be configured not to expose resolved globals in its own diagnostic log
 
 ## Existing-network contract (not packet proof)
 
-No managed network creation is implemented. Existing simple SDN zone with dnsmasq
+The existing-network mode is preserved; its approval remains external and must
+cover host INPUT, hairpin, spoofing and IPv6 paths, not only FORWARD rules.
+The separate network behavior offers read-only diagnostics; public `provision`
+unconditionally refuses before intent or mutation and does not authorize managed
+VM start. Existing simple SDN zone with dnsmasq
 DHCP, explicit subnet gateway/SNAT/ranges, active node bridge, available node SDN
 status and existing vnet firewall forward DROP plus operator-source ACCEPT are
 required. No arbitrary bridge or vmbr0 fallback, host hooks, global PVE firewall
@@ -91,6 +104,10 @@ policyOptions}` from the read APIs in `Installer.network()`. External reviewer
 approval includes that revision, reviewer identity, operator-route and isolation
 policy records; `policyRulesSha256` hashes actual rules. This approval is an
 explicit human trust input, NOT cryptographic proof that the reviewer ran tests.
+Subnet DHCP responses must be parsed objects with only `start-address` and
+`end-address`, ordered, nonoverlapping and within the returned canonical `cidr`.
+Request strings are not accepted. This representation correction changes existing
+snapshot hashes and requires renewed reviewer approval; no old approval migration.
 Any snapshot change stops before writes and needs renewed approval. Nothing in
 example/config.json approves a real subnet. Operator-selected network and public
 release identities are explicit parameters.

@@ -105,6 +105,9 @@ export class Api {
       if (!result.success) throw 0;
       const body = JSON.parse(new TextDecoder().decode(result.stdout));
       if (!("data" in body)) throw 0;
+      // Network index reports pending interfaces.new diff as response metadata,
+      // NOT in data rows. Never lose this preservation guard on unwrap.
+      if (/\/network(?:\?|$)/.test(path) && body.changes) throw 0;
       return body.data;
     } catch {
       throw new Error("Proxmox API request failed (details suppressed)");

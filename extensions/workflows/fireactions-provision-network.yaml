@@ -1,0 +1,29 @@
+id: e5ea7dab-b4c3-4fcf-9908-f855a029a0e9
+name: fireactions-provision-network
+version: 1
+description: 'DISABLED provisioning: read-only plan/inspection only. Complete namespace capability and managed isolation unresolved; task19.1 BLOCKED.'
+inputs:
+  properties:
+    network:
+      type: string
+      description: Name of explicitly configured fireactions network definition
+  required: [network]
+jobs:
+  - name: preflight
+    steps:
+      - name: inspect
+        task:
+          type: behavior
+          behavior: ${{ inputs.network }}
+          methodName: inspect
+  - name: diagnostics
+    dependsOn:
+      - job: preflight
+        condition:
+          type: succeeded
+    steps:
+      - name: blocked-capability-status
+        task:
+          type: behavior
+          behavior: ${{ inputs.network }}
+          methodName: plan
